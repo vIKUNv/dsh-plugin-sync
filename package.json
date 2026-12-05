@@ -1,6 +1,6 @@
-﻿{
+{
     "name":  "dsh-plugin-sync",
-    "version":  "0.1.4",
+    "version":  "0.1.5",
     "private":  true,
     "description":  "DSH åŒç«¯åŒæ­¥ï¼šå·¦è¾¹æ æŒ‰é’®ï¼Œæ‰“åŒ…/æ ¡éªŒ/æ¢å¤é±¼ç¤¾å­˜æ¡£ï¼ˆWindows ä¸Ž Linux é€šç”¨ï¼‰",
     "type":  "module",

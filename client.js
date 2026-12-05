@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 
     const box = {
       padding: '24px 28px',
-      maxWidth: 760,
+      maxWidth: 860,
       color: 'var(--dsw-alias-text-primary, #1f2328)',
       font: '14px/1.7 system-ui, -apple-system, "Segoe UI", sans-serif',
     };
@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
       cursor: 'pointer',
       fontSize: 14,
     };
+    const btnSm = { ...btn, padding: '4px 10px', fontSize: 12 };
     const dim = { color: 'var(--dsw-alias-text-secondary, #6b7280)', fontSize: 13 };
     const hint = { ...dim, marginTop: 4, lineHeight: 1.6 };
     const ol = { margin: '8px 0 0', paddingLeft: 20, ...dim };
@@ -38,12 +39,18 @@ window.__ModuleLoader__.load({
       borderRadius: 4,
       wordBreak: 'break-all',
     };
-
-    const ACTION_TEXT = {
-      idle: '空闲（还没动过）',
-      packed: '刚导出（包已生成）',
-      installed: '刚恢复（数据已替换）',
+    const qbtn = {
+      width: 20, height: 20, lineHeight: '18px', padding: 0, marginLeft: 6,
+      borderRadius: '50%', border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.2))',
+      background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12,
+      verticalAlign: 'middle',
     };
+    const tip = {
+      marginTop: 8, padding: '10px 12px', borderRadius: 8,
+      background: 'var(--dsw-alias-surface-strong, rgba(0,0,0,.04))',
+      ...dim, lineHeight: 1.65,
+    };
+    const warn = { color: '#c0392b' };
 
     function fmtBytes(n) {
       if (!n && n !== 0) return '-';
@@ -65,6 +72,38 @@ window.__ModuleLoader__.load({
       return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
     }
 
+    function ago(iso) {
+      if (!iso) return '没连过';
+      const t = new Date(iso).getTime();
+      if (Number.isNaN(t)) return '没连过';
+      const m = Math.round((Date.now() - t) / 60000);
+      if (m < 1) return '刚刚';
+      if (m < 60) return m + ' 分钟前';
+      const hr = Math.round(m / 60);
+      if (hr < 24) return hr + ' 小时前';
+      return Math.round(hr / 24) + ' 天前';
+    }
+
+    /** 小问号：点一下展开更细的说明 */
+    function Info({ children }) {
+      const [open, setOpen] = React.useState(false);
+      return h('span', null,
+        h('button', {
+          style: { ...qbtn, ...(open ? { background: 'var(--dsw-alias-surface-strong, rgba(0,0,0,.08))' } : null) },
+          title: open ? '收起说明' : '点开看说明',
+          onClick: () => setOpen(!open),
+        }, '?'),
+        open ? h('div', { style: tip }, children) : null);
+    }
+
+    function Section({ title, info, right, children }) {
+      return h('div', { style: card },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' } },
+          h('div', null, h('b', null, title), info ? h(Info, null, info) : null),
+          right || null),
+        children);
+    }
+
     function SyncGlyph() {
       return h('svg', {
         viewBox: '0 0 24 24', width: 20, height: 20, 'aria-hidden': true,
@@ -77,12 +116,19 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    const ACTION_TEXT = {
+      idle: '空闲（还没动过）',
+      packed: '刚导出（包已生成）',
+      installed: '刚恢复（数据已替换）',
+    };
+
     function SyncPage() {
       const [st, setSt] = React.useState(null);
       const [busy, setBusy] = React.useState('');
       const [msg, setMsg] = React.useState('');
       const [loadedAt, setLoadedAt] = React.useState(null);
-      const [connBusy, setConnBusy] = React.useState('');
+      const [pairId, setPairId] = React.useState('');
+      const [keepDraft, setKeepDraft] = React.useState('');
 
       const load = React.useCallback(() => {
         fetch('/api/dsh-sync/status', { headers: { accept: 'application/json' } })
@@ -93,159 +139,329 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         load();
-        const t = setInterval(load, 5000);
-        return () => clearInterval(t);
       }, [load]);
 
-      const act = (name) => {
-        if (name === 'import' && !window.confirm(
-          '「从中转盘恢复」会用包里的数据覆盖这台机器现在的鱼社存档。\n' +
-          '旧数据会先自动备份，不满意可以回滚。\n\n' +
-          '建议先把鱼设成「歇着」，再点恢复。继续吗？')) return;
-        setBusy(name);
-        setMsg('');
-        fetch('/api/dsh-sync/' + name, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: '{}',
-        })
-          .then((r) => r.json())
-          .then((j) => setMsg(j.ok
-            ? (name === 'export' ? '已导出并校验通过，包在中转盘里' : '已恢复，原数据已备份')
-            : ('失败：' + (j.error || j.step || '未知错误'))))
+      const post = (name, body) => fetch('/api/dsh-sync/' + name, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      }).then((r) => r.json());
+
+      const conn = (st && st.conn) || { running: false, peers: [], peerConnected: false };
+      const state = (st && st.state) || {};
+      const packs = (st && st.packages) || [];
+      const pair = (st && st.pair) || { selfId: '', devices: [] };
+      const limits = (st && st.limits) || { packages: 5, backups: 3 };
+      const idleMin = st && st.idleMs ? Math.round(st.idleMs / 60000) : 0;
+      const actionText = ACTION_TEXT[state.lastAction] || String(state.lastAction || 'idle');
+      const known = pair.devices || [];
+
+      const doConnect = (on) => {
+        setBusy(on ? 'connect' : 'disconnect');
+        setMsg(on ? '正在启动同步…' : '正在停止同步…');
+        post(on ? 'connect' : 'disconnect')
+          .then((j) => {
+            if (!j.ok) setMsg('失败：' + (j.error || '未知错误'));
+            else if (on) setMsg(j.conn && j.conn.peerConnected ? '已连接' : '本机起来了，等另一台也点「开始连接」');
+            else setMsg('已断开，同步停了');
+          })
           .catch((e) => setMsg('失败：' + e.message))
           .finally(() => { setBusy(''); load(); });
       };
 
-      const conn = (st && st.conn) || {};
-      const connAction = (name) => {
-        setConnBusy(name);
+      const doPair = (body) => {
+        setBusy('pair');
         setMsg('');
-        fetch('/api/dsh-sync/' + name, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: '{}',
-        })
-          .then((r) => r.json())
+        post('pair', body)
           .then((j) => {
-            if (!j.ok) setMsg('失败：' + (j.error || '连接没起来'));
-            else if (name === 'connect') setMsg(j.conn && j.conn.peerConnected ? '已连接' : '本机起来了，等另一台也点「开始连接」');
-            else setMsg('已断开');
-            load();
+            if (!j.ok) setMsg('失败：' + (j.error || '配对没成功'));
+            else if (body.remove) setMsg('已取消配对');
+            else setMsg(j.shared ? '配对好了，两台互认了' : '这台已经认识它了（对方也要认识你一次）');
+            setPairId('');
           })
           .catch((e) => setMsg('失败：' + e.message))
-          .finally(() => setConnBusy(''));
+          .finally(() => { setBusy(''); load(); });
       };
 
-      const state = (st && st.state) || {};
-      const packs = (st && st.packages) || [];
-      const cfg = (st && st.config) || {};
-      const actionText = ACTION_TEXT[state.lastAction] || String(state.lastAction || 'idle');
+      const doExport = () => {
+        setBusy('export');
+        setMsg('');
+        post('export')
+          .then((j) => {
+            if (!j.ok) setMsg('失败：' + (j.error || j.step || '未知错误'));
+            else {
+              let t = '已导出并校验通过';
+              if (j.pruned) t += `，顺手清掉了 ${j.pruned} 个旧包`;
+              if (j.peerOnline === false) t += '（另一台现在不在线，等它开了才能收到）';
+              setMsg(t);
+            }
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => { setBusy(''); load(); });
+      };
+
+      const doImport = (force) => {
+        if (!force && !window.confirm(
+          '「从中转盘恢复」会用包里的数据覆盖这台机器现在的鱼社存档。\n' +
+          '旧数据会先自动备份，不满意可以回滚。\n\n' +
+          '建议先把鱼设成「歇着」，再点恢复。继续吗？')) return;
+        setBusy('import');
+        setMsg('');
+        post('import', force ? { force: true } : {})
+          .then((j) => {
+            if (j.needForce) {
+              setBusy('');
+              if (window.confirm('这个包比你本机现在的数据还旧，恢复会盖掉较新的进度。\n真的要用这个包吗？')) doImport(true);
+              return;
+            }
+            if (!j.ok) setMsg('失败：' + (j.error || j.step || '未知错误'));
+            else setMsg('已恢复，原数据已备份');
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => { setBusy(''); load(); });
+      };
+
+      const copyText = (text, okMsg) => {
+        const fallback = () => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            setMsg(ok ? okMsg : '这台浏览器不让复制，请长按下面那串手动选中');
+          } catch {
+            setMsg('复制不了，请长按下面那串手动选中');
+          }
+        };
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(() => setMsg(okMsg)).catch(fallback);
+        } else {
+          fallback();
+        }
+      };
+
+      const connColor = conn.peerConnected ? '#2d7d46' : (conn.running ? '#b8860b' : '#c0392b');
+      const connText = conn.peerConnected ? '已连接' : (conn.running ? '本机已开，等另一台' : '未连接');
 
       return h('div', { style: { ...box, height: '100%', overflowY: 'auto', boxSizing: 'border-box' } },
         h('h2', { style: { margin: '0 0 4px', fontSize: 20 } }, '双端同步'),
-        h('div', { style: dim }, '把「这台机器的鱼社存档」打包寄出去，或者把「另一台机器寄来的存档」收到这台机器。两台机器不能同时养鱼，所以用导出/恢复来交接。'),
+        h('div', { style: dim }, '把「这台机器的鱼社存档」打包寄出去，或者把「另一台机器寄来的存档」收到这台机器；两台用导出/恢复来交接，所以两边不会同时养同一条鱼。'),
 
-        h('div', { style: card },
-          h('b', null, '它管什么'),
+        // ── 一句话状态 + 刷新
+        h('div', { style: { ...card, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
+          h('div', null,
+            h('div', null,
+              h('b', null, '状态：'), actionText,
+              h('span', { style: { marginLeft: 12, color: connColor } }, '· 同步' + connText)),
+            h('div', { style: { ...dim, marginTop: 2 } },
+              '最后刷新 ', loadedAt ? fmtClock(loadedAt) : '…', '（不会自动刷；看到的都是「点刷新那一刻」的状态，点右边「刷新全部」才更新）',
+              idleMin ? `；闲置 ${idleMin} 分钟会自动断同步` : '')),
+          h('button', {
+            style: btn,
+            disabled: !!busy,
+            onClick: () => { setMsg(''); load(); },
+            title: '把所有内容重新读一遍（状态、连接、配对、包）',
+          }, '刷新全部')),
+
+        msg ? h('div', {
+          style: { marginTop: 10, color: msg.startsWith('失败') ? '#c0392b' : '#2d7d46' },
+        }, msg) : null,
+
+        // ── 连接
+        h(Section, {
+          title: '连接（同步进程）',
+          info: h('span', null,
+            '同步进程平时**不跑**，也不会在后台偷偷开。你打开这一页只会「看」，点了「开始连接」它才启动；',
+            '手点「断开」，或者这一页闲置太久没人看，它就自己停。',
+            h('br'),
+            h('b', null, '为什么点进来才开：'), '不占内存、不耗电、不在后台连网。'),
+          right: h('div', { style: { display: 'flex', gap: 8 } },
+            h('button', {
+              style: btn, disabled: !!busy || conn.running,
+              onClick: () => doConnect(true),
+            }, busy === 'connect' ? '连接中…' : '开始连接'),
+            h('button', {
+              style: btn, disabled: !!busy || !conn.running,
+              onClick: () => doConnect(false),
+            }, busy === 'disconnect' ? '断开中…' : '断开')),
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('span', { style: { color: connColor, fontWeight: 600 } }, connText),
+            conn.running && conn.selfShort ? h('span', { style: dim }, '本机 ' + conn.selfShort) : null),
+          conn.peers && conn.peers.length
+            ? h('div', { style: { ...hint, marginTop: 6 } },
+              '对端：', conn.peers.map((p, i) => h('span', { key: p.id },
+                (i ? '，' : ''), p.short, p.connected ? '（在线' + (p.address ? ' ' + p.address : '') + '）' : '（离线）')))
+            : h('div', { style: { ...hint, marginTop: 6 } }, '还没配对过任何机器。'),
+
+          h('div', { style: { ...hint, marginTop: 8, ...warn } },
+            '同一个鱼池只能在一台机器上「活着」：搬完记得让原来那台把鱼社停掉，别两边同时开。')),
+
+        // ── 配对
+        h(Section, {
+          title: '两台机器互相认识（配对）',
+          info: h('span', null,
+            h('b', null, '做一次就够，以后都记得。'), 'A 把本机 ID 给 B，B 粘进去点「配对」；两边各做一次就互认，中转盘文件夹也会自动共享。',
+            h('br'),
+            '配对要同步在跑着，所以顺序是：先「开始连接」，再配对。'),
+        },
+          h('div', { style: { ...dim, marginBottom: 4 } },
+            h('b', null, '本机 ID：'),
+            h('div', { style: { marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              h('textarea', {
+                readOnly: true,
+                value: pair.selfId || '',
+                placeholder: pair.selfId ? '' : '先点一次「开始连接」，之后本机 ID 就记住了',
+                rows: pair.selfId ? 2 : 1,
+                style: {
+                  flex: '1 1 320px', minWidth: 0, padding: '8px 10px', borderRadius: 8,
+                  border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))',
+                  background: 'transparent', color: 'inherit', fontSize: 12,
+                  fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', resize: 'vertical',
+                },
+              }),
+              h('button', { style: btn, disabled: !pair.selfId, onClick: () => copyText(pair.selfId, '本机 ID 已复制') }, '复制本机 ID'))),
+
+          h('div', { style: { marginTop: 14, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              style: {
+                flex: '1 1 320px', minWidth: 0, padding: '8px 10px', borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))',
+                background: 'transparent', color: 'inherit', fontSize: 13,
+                fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+              },
+              placeholder: '粘贴另一台机器的设备 ID',
+              value: pairId,
+              onChange: (e) => setPairId(e.target.value),
+            }),
+            h('button', {
+              style: btn,
+              disabled: busy === 'pair' || !pairId.trim(),
+              onClick: () => doPair({ deviceId: pairId.trim() }),
+            }, busy === 'pair' ? '配对中…' : '配对')),
+
+          known.length
+            ? h('div', { style: { marginTop: 12 } },
+              h('div', { style: dim }, h('b', null, '已认识：')),
+              known.map((d) => h('div', {
+                key: d.id,
+                style: { display: 'flex', justifyContent: 'space-between', gap: 10, padding: '6px 0', alignItems: 'center', flexWrap: 'wrap' },
+              },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { fontFamily: 'ui-monospace, monospace', fontSize: 12, wordBreak: 'break-all' } },
+                    d.short + '…', d.name ? h('span', { style: { marginLeft: 8, fontFamily: 'inherit' } }, d.name) : null),
+                  h('div', { style: dim }, '上次连上：' + ago(d.lastConnectedAt))),
+                h('button', {
+                  style: { ...btnSm, color: '#c0392b' },
+                  disabled: busy === 'pair',
+                  onClick: () => {
+                    if (window.confirm('取消和这台机器的配对？\n（对方那台也要取消，否则它还会一直等你）')) doPair({ deviceId: d.id, remove: true });
+                  },
+                }, '取消配对'))))
+            : h('div', { style: { ...hint, marginTop: 10 } }, '还没认识别的机器。')),
+
+        // ── 搬运
+        h(Section, {
+          title: '搬鱼（导出 / 恢复）',
+          info: h('span', null,
+            h('b', null, '导出：'), '把本机存档打包、校验，放进中转盘。只读，不改本机，随时可以点。',
+            h('br'),
+            h('b', null, '恢复：'), '用中转盘里的包覆盖本机存档。开始前会自动备份，不满意能回滚。'),
+        },
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 24 } },
+            h('div', { style: { flex: '1 1 300px' } },
+              h('button', { style: btn, disabled: !!busy, onClick: doExport },
+                busy === 'export' ? '导出中…' : '导出到中转盘'),
+              h('div', { style: hint },
+                '只读操作。包会留在中转盘里，靠同步送到另一台；',
+                `本地只留最近 ${limits.packages} 个包。`)),
+            h('div', { style: { flex: '1 1 300px' } },
+              h('button', { style: { ...btn, ...warn }, disabled: !!busy, onClick: () => doImport(false) },
+                busy === 'import' ? '恢复中…' : '从中转盘恢复'),
+              h('div', { style: hint },
+                h('span', { style: warn }, '会覆盖本机存档'),
+                '，开始前自动备份到 ',
+                h('span', { style: code }, (st && st.config && st.config.backup) || '-'),
+                `；只留最近 ${limits.backups} 份备份。`)))),
+
+        // ── 包列表
+        h(Section, {
+          title: '中转盘里的包',
+          info: h('span', null,
+            '中转盘里的包会自动按「本机保留几个」清理，太老的会被删掉；',
+            '另一台机器没收到之前别手动删包。'),
+          right: h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h('span', { style: dim }, '本地保留'),
+            h('input', {
+              type: 'number', min: 1, max: 20,
+              value: keepDraft !== '' ? keepDraft : String(limits.packages),
+              onChange: (e) => setKeepDraft(e.target.value),
+              style: {
+                width: 68, padding: '4px 6px', borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))',
+                background: 'transparent', color: 'inherit', fontSize: 13,
+              },
+            }),
+            h('span', { style: dim }, '个'),
+            h('button', {
+              style: btnSm,
+              disabled: busy === 'settings',
+              onClick: () => {
+                setBusy('settings');
+                const n = Number(keepDraft !== '' ? keepDraft : limits.packages);
+                post('settings', { keepPackages: n, keepBackups: limits.backups })
+                  .then((j) => {
+                    setMsg(j.ok ? `已设置：本地保留 ${j.settings.keepPackages} 个包` : ('失败：' + (j.error || '未知错误')));
+                    setKeepDraft('');
+                  })
+                  .catch((e) => setMsg('失败：' + e.message))
+                  .finally(() => { setBusy(''); load(); });
+              },
+            }, '保存')),
+        },
+          packs.length === 0
+            ? h('div', { style: { ...dim, marginTop: 6 } }, '还没有包。点上面的「导出到中转盘」就会有一个。')
+            : packs.map((p, i) => h('div', {
+              key: p.name,
+              style: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border, rgba(0,0,0,.08))', flexWrap: 'wrap' },
+            },
+              h('div', { style: { minWidth: 0 } },
+                h('div', { style: { wordBreak: 'break-all' } },
+                  p.name,
+                  i === 0 ? h('span', { style: { marginLeft: 8, color: '#2d7d46', fontSize: 12 } }, '← 最新') : null,
+                  p.self ? h('span', { style: { marginLeft: 8, fontSize: 12, color: '#2d7d46' } }, '本机导出') : null,
+                  p.host ? h('span', { style: { marginLeft: 8, fontSize: 12, ...dim } }, '来自 ' + p.host) : null,
+                  p.olderThanLocal ? h('span', { style: { marginLeft: 8, fontSize: 12, ...warn } }, '比本机旧') : null),
+                h('div', { style: dim }, '打包时间：' + fmtTime(p.at))),
+              h('div', { style: { ...dim, whiteSpace: 'nowrap' } }, fmtBytes(p.size))))),
+
+        h('div', { style: { ...hint, marginTop: 10 } },
+          '这边有、另一台没有？先等十几秒再点「刷新全部」；还不出现就是另一台的同步没开，让它点一下「开始连接」。'),
+
+        // ── 它管什么
+        h(Section, { title: '它管什么' },
           h('div', { style: hint },
-            '只打包鱼社存档（', h('span', { style: code }, '~/.dsh/storages/dsh-yushe'), '，19 个文件）：鱼池、当前这条鱼、鱼社里的记忆、日记草稿、足迹、零花钱、上网习惯、B站互动缓存。'),
+            '只打包鱼社存档（', h('span', { style: code }, '~/.dsh/storages/dsh-yushe'), '）：鱼池、当前这条鱼、鱼社里的记忆、日记草稿、足迹、零花钱、上网习惯、B站互动缓存。'),
           h('div', { style: hint },
             h('b', null, '不管：'), 'DSH 长期记忆（', h('span', { style: code }, '~/.dsh/memories'), '）、插件本体、大飞鱼/QQ 网关的配置、聊天记录、B站登录凭证——这些不跟着包走，两台各自装、各自配。'),
           h('div', { style: hint },
             h('b', null, '和邻居的分工：'), '鱼社（dsh-plugin-yushe）负责养鱼，本插件负责把鱼搬走；插件本体从 GitHub 安装，不用存档搬。')),
 
-        h('div', { style: card },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            h('b', null, '连接：'),
-            h('span', { style: { color: conn.peerConnected ? '#2d7d46' : (conn.running ? '#b8860b' : '#c0392b') } },
-              conn.peerConnected ? '已连接' : (conn.running ? '本机已开，等另一台' : '未连接'))),
-          h('div', { style: hint },
-            '同步进程只在你要搬运时才启动，平时不跑、不占电。',
-            h('br'), '两端都点「开始连接」，互相连上变「已连接」，就能转包了。'),
-          conn.running && conn.peers && conn.peers.length
-            ? h('div', { style: hint },
-              '对端：', conn.peers.map((p, i) => h('span', { key: p.id },
-                (i ? '，' : ''), p.short, p.connected ? '（在线' + (p.address ? ' ' + p.address : '') + '）' : '（离线）')))
-            : null,
-          h('div', { style: { marginTop: 12, display: 'flex', gap: 10, flexWrap: 'wrap' } },
-            h('button', {
-              style: btn,
-              disabled: !!connBusy,
-              onClick: () => connAction('connect'),
-            }, connBusy === 'connect' ? '连接中…' : '开始连接'),
-            h('button', {
-              style: btn,
-              disabled: !!connBusy || !conn.running,
-              onClick: () => connAction('disconnect'),
-            }, connBusy === 'disconnect' ? '断开中…' : '断开')),
-          h('div', { style: { ...hint, marginTop: 8 } },
-            '连上以后：先「导出到中转盘」，等包传到对面，再到对面点「从中转盘恢复」。')),
-
-        h('div', { style: card },
-          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
-            h('div', null,
-              h('div', null, h('b', null, '当前状态：'), actionText),
-              h('div', { style: { ...dim, marginTop: 2 } },
-                '最后刷新：', loadedAt ? fmtClock(loadedAt) : '…', '（每 5 秒自动刷一次）')),
-            h('button', {
-              style: btn,
-              disabled: !!busy,
-              onClick: () => { setMsg(''); load(); },
-            }, '刷新')),
-          h('div', { style: hint },
-            '状态含义：', h('b', null, '空闲'), ' = 还没动过；', h('b', null, '刚导出'), ' = 刚打好包；', h('b', null, '刚恢复'), ' = 刚把包换进来。'),
-          h('div', { style: hint },
-            'epoch ', String(state.epoch || 0), ' = 这台机器「累计导出过几次」（只是编号，用来对包和备份，不是鱼的数据；两台各算各的，对不上是正常的）。'),
-          h('div', { style: { ...dim, marginTop: 6 } }, h('b', null, '本机存档：'), h('span', { style: code }, cfg.source || '-')),
-          h('div', { style: { ...dim, marginTop: 2 } }, h('b', null, '中转盘：'), h('span', { style: code }, cfg.transit || '-')),
-
-          h('div', { style: { marginTop: 16, display: 'flex', flexWrap: 'wrap', gap: 24 } },
-            h('div', { style: { flex: '1 1 300px' } },
-              h('button', { style: btn, disabled: !!busy, onClick: () => act('export') },
-                busy === 'export' ? '导出中…' : '导出到中转盘'),
-              h('div', { style: hint },
-                h('b', null, '做什么：'), '把本机存档打包、校验，放进中转盘，等另一台机器来收。',
-                h('br'), h('b', null, '会改数据吗：'), '不会。只读，随时可以点。',
-                h('br'), h('b', null, '什么时候点：'), '「这台机器」是新的、想交给另一台的时候。')),
-            h('div', { style: { flex: '1 1 300px' } },
-              h('button', { style: btn, disabled: !!busy, onClick: () => act('import') },
-                busy === 'import' ? '恢复中…' : '从中转盘恢复'),
-              h('div', { style: hint },
-                h('b', null, '做什么：'), '拿中转盘里最新的包，覆盖本机存档，让两台变成同一条鱼。',
-                h('br'), h('b', null, '会改数据吗：'), '会。覆盖前自动备份到 ', h('span', { style: code }, cfg.backup || '-'), '，不满意能回滚。',
-                h('br'), h('b', null, '什么时候点：'), '另一台刚导出、包已经传到本机中转盘的时候。'))),
-          msg ? h('div', { style: { marginTop: 14, color: msg.startsWith('失败') ? '#c0392b' : '#2d7d46' } }, msg) : null),
-
-        h('div', { style: card },
-          h('b', null, '怎么用（四步）'),
+        // ── 四步
+        h(Section, { title: '怎么用（四步）' },
           h('ol', { style: ol },
-            h('li', null, '在「你现在用的那台」点「导出到中转盘」——把当前存档寄出去。只读，那台自己不会变。'),
-            h('li', null, '等包同步到另一台（两边都开着 Syncthing，同一个 WiFi 下几秒钟）。'),
+            h('li', null, '两台都点「开始连接」，等状态变成「已连接」。'),
+            h('li', null, '在「你现在用的那台」点「导出到中转盘」。'),
             h('li', null, '在「你要接手的那台」，先在鱼社里让鱼「歇着」，再点「从中转盘恢复」。'),
-            h('li', null, '接手的那台成为活的；原来那台把鱼社停掉（或让鱼歇着），别两边同时开。')),
+            h('li', null, '搬完点「断开」；原来那台把鱼社停掉，别两边同时开。')),
           h('div', { style: { ...hint, marginTop: 10 } },
             h('b', null, '举例：'), '手机 → 电脑 = 手机点「导出」、电脑点「恢复」；电脑 → 手机就反过来。'),
           h('div', { style: { ...hint, marginTop: 6 } },
-            '数据线不需要——包是靠 Syncthing 走网络的（同一 WiFi 或中转服务器）。数据线只在「第一次把插件装到手机」时用一下。')),
-
-        h('div', { style: card },
-          h('b', null, '中转盘里的包'),
-          packs.length === 0
-            ? h('div', { style: { ...dim, marginTop: 6 } }, '还没有包。点上面的「导出到中转盘」就会有一个。')
-            : packs.map((p, i) => h('div', {
-                key: p.name,
-                style: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border, rgba(0,0,0,.08))' },
-              },
-                h('div', { style: { minWidth: 0 } },
-                  h('div', { style: { wordBreak: 'break-all' } },
-                    p.name,
-                    i === 0 ? h('span', { style: { marginLeft: 8, color: '#2d7d46', fontSize: 12 } }, '← 最新') : null),
-                  h('div', { style: dim }, '打包时间：' + fmtTime(p.at))),
-                h('div', { style: { ...dim, whiteSpace: 'nowrap' } }, fmtBytes(p.size))))),
-
-        h('div', { style: { ...hint, marginTop: 10 } },
-          '这边有、另一台没有？先等十几秒再点「刷新」；还不出现就是另一台的 Syncthing 没在跑，把它开起来再等。'),
+            '数据线不需要——包是靠同步走网络的（同一 WiFi 几秒，异地走中继）。数据线只在「第一次把插件装到手机」时用一下。')),
 
         h('div', { style: { ...dim, marginTop: 12 } },
           '包的内容：鱼社存档（不含 B站 登录凭证），带每个文件的校验值。中转盘和备份目录都在 .dsh 下。'));

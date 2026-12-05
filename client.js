@@ -82,6 +82,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState('');
       const [msg, setMsg] = React.useState('');
       const [loadedAt, setLoadedAt] = React.useState(null);
+      const [connBusy, setConnBusy] = React.useState('');
 
       const load = React.useCallback(() => {
         fetch('/api/dsh-sync/status', { headers: { accept: 'application/json' } })
@@ -116,6 +117,26 @@ window.__ModuleLoader__.load({
           .finally(() => { setBusy(''); load(); });
       };
 
+      const conn = (st && st.conn) || {};
+      const connAction = (name) => {
+        setConnBusy(name);
+        setMsg('');
+        fetch('/api/dsh-sync/' + name, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        })
+          .then((r) => r.json())
+          .then((j) => {
+            if (!j.ok) setMsg('失败：' + (j.error || '连接没起来'));
+            else if (name === 'connect') setMsg(j.conn && j.conn.peerConnected ? '已连接' : '本机起来了，等另一台也点「开始连接」');
+            else setMsg('已断开');
+            load();
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => setConnBusy(''));
+      };
+
       const state = (st && st.state) || {};
       const packs = (st && st.packages) || [];
       const cfg = (st && st.config) || {};
@@ -133,6 +154,33 @@ window.__ModuleLoader__.load({
             h('b', null, '不管：'), 'DSH 长期记忆（', h('span', { style: code }, '~/.dsh/memories'), '）、插件本体、大飞鱼/QQ 网关的配置、聊天记录、B站登录凭证——这些不跟着包走，两台各自装、各自配。'),
           h('div', { style: hint },
             h('b', null, '和邻居的分工：'), '鱼社（dsh-plugin-yushe）负责养鱼，本插件负责把鱼搬走；插件本体从 GitHub 安装，不用存档搬。')),
+
+        h('div', { style: card },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            h('b', null, '连接：'),
+            h('span', { style: { color: conn.peerConnected ? '#2d7d46' : (conn.running ? '#b8860b' : '#c0392b') } },
+              conn.peerConnected ? '已连接' : (conn.running ? '本机已开，等另一台' : '未连接'))),
+          h('div', { style: hint },
+            '同步进程只在你要搬运时才启动，平时不跑、不占电。',
+            h('br'), '两端都点「开始连接」，互相连上变「已连接」，就能转包了。'),
+          conn.running && conn.peers && conn.peers.length
+            ? h('div', { style: hint },
+              '对端：', conn.peers.map((p, i) => h('span', { key: p.id },
+                (i ? '，' : ''), p.short, p.connected ? '（在线' + (p.address ? ' ' + p.address : '') + '）' : '（离线）')))
+            : null,
+          h('div', { style: { marginTop: 12, display: 'flex', gap: 10, flexWrap: 'wrap' } },
+            h('button', {
+              style: btn,
+              disabled: !!connBusy,
+              onClick: () => connAction('connect'),
+            }, connBusy === 'connect' ? '连接中…' : '开始连接'),
+            h('button', {
+              style: btn,
+              disabled: !!connBusy || !conn.running,
+              onClick: () => connAction('disconnect'),
+            }, connBusy === 'disconnect' ? '断开中…' : '断开')),
+          h('div', { style: { ...hint, marginTop: 8 } },
+            '连上以后：先「导出到中转盘」，等包传到对面，再到对面点「从中转盘恢复」。')),
 
         h('div', { style: card },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },

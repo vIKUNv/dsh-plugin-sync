@@ -1,0 +1,25 @@
+{
+  "name": "dsh-plugin-sync",
+  "version": "0.1.1",
+  "private": true,
+  "description": "DSH 双端同步：左边栏按钮，打包/校验/恢复鱼社存档（Windows 与 Linux 通用）",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "sync-core.mjs",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

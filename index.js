@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFile, mkdir, readdir, stat } from 'node:fs/promises';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 
 export const name = 'dsh-sync';
 
@@ -17,6 +18,69 @@ function defaults(config = {}) {
     work: config.work || join(home, 'sync-work'),
   };
 }
+
+/** 读 ~/.dsh/sync-plugin.json（可选）：{"syncthingBinary":"…","syncthingHome":"…"} */
+function loadUserConfig(home) {
+  for (const p of [join(home, 'sync-plugin.json'), join(home, 'sync', 'config.json')]) {
+    try { return JSON.parse(readFileSync(p, 'utf8')); } catch { /* 没有就算了 */ }
+  }
+  return {};
+}
+
+function firstFile(cands) {
+  for (const c of cands) { if (c && existsSync(c)) return c; }
+  return '';
+}
+
+function firstHome(cands) {
+  for (const c of cands) { if (c && existsSync(join(c, 'config.xml'))) return c; }
+  return '';
+}
+
+/** 扫一层子目录，拼出候选路径（比如 syncthing\版本号\syncthing.exe） */
+function scanDir(root, child) {
+  const out = [];
+  try { for (const n of readdirSync(root)) out.push(join(root, n, child)); } catch { /* 目录不存在 */ }
+  return out;
+}
+
+/** Syncthing 的位置按平台走，允许 config 覆盖；找不到默认位置时多探几处 */
+function stDefaults(config = {}, home = process.env.DSH_HOME || join(process.env.HOME || '/root', '.dsh')) {
+  const win = process.platform === 'win32';
+  const local = process.env.LOCALAPPDATA || join(process.env.USERPROFILE || homedir(), 'AppData', 'Local');
+  if (!win) {
+    return {
+      binary: config.syncthingBinary || process.env.DSH_SYNCTHING_BIN || '/usr/local/bin/syncthing',
+      home: config.syncthingHome || process.env.DSH_SYNCTHING_HOME || join(home, 'syncthing'),
+      gui: config.syncthingGui || 'http://127.0.0.1:8384',
+      log: config.syncthingLog || join(home, 'sync-work', 'syncthing.log'),
+    };
+  }
+  const ws = join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+  const bins = [
+    config.syncthingBinary,
+    process.env.DSH_SYNCTHING_BIN,
+    join(local, 'Programs', 'Syncthing', 'Syncthing.exe'),
+    join(local, 'Syncthing', 'syncthing.exe'),
+    ...scanDir(join(ws, 'syncthing'), 'syncthing.exe'),
+    join(ws, 'tools', 'syncthing.exe'),
+  ].filter(Boolean);
+  const homes = [
+    config.syncthingHome,
+    process.env.DSH_SYNCTHING_HOME,
+    join(local, 'Syncthing'),
+    join(ws, 'syncthing-home'),
+    ...scanDir(join(ws, 'syncthing'), ''),
+  ].filter(Boolean);
+  return {
+    binary: firstFile(bins) || join(local, 'Programs', 'Syncthing', 'Syncthing.exe'),
+    home: firstHome(homes) || join(local, 'Syncthing'),
+    gui: config.syncthingGui || 'http://127.0.0.1:8384',
+    log: config.syncthingLog || join(home, 'sync-work', 'syncthing.log'),
+  };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function runCore(cfg, args, timeoutMs = 120000) {
   return new Promise((resolvePromise) => {
@@ -63,6 +127,92 @@ async function listPackages(cfg) {
   }
 }
 
+/* ---------- Syncthing 连接（按需起停，不常开） ---------- */
+
+async function stApiKey(st) {
+  try {
+    const xml = await readFile(join(st.home, 'config.xml'), 'utf8');
+    const m = xml.match(/<apikey>([^<]+)<\/apikey>/);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+async function stGet(st, path) {
+  const key = await stApiKey(st);
+  const res = await fetch(st.gui + path, {
+    headers: { 'X-API-Key': key },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+async function connStatus(st) {
+  try {
+    const c = await stGet(st, '/rest/system/connections');
+    const map = c.connections || {};
+    const peers = Object.keys(map).map((id) => ({
+      id,
+      short: id.slice(0, 7),
+      connected: !!map[id].connected,
+      address: map[id].address || '',
+    }));
+    let self = '';
+    try { self = (await stGet(st, '/rest/system/status')).myID || ''; } catch { /* ignore */ }
+    return {
+      running: true,
+      selfShort: self.slice(0, 7),
+      peers,
+      peerConnected: peers.some((p) => p.connected),
+    };
+  } catch {
+    return { running: false, selfShort: '', peers: [], peerConnected: false };
+  }
+}
+
+async function stStart(st) {
+  const cur = await connStatus(st);
+  if (cur.running) return cur;
+  await mkdir(st.home, { recursive: true });
+  await mkdir(join(st.home, '..', 'sync-work'), { recursive: true }).catch(() => {});
+  let fd = 'ignore';
+  try { fd = openSync(st.log, 'a'); } catch { fd = 'ignore'; }
+  const child = spawn(st.binary, ['--home=' + st.home, '--no-browser', '--logfile=' + st.log], {
+    detached: true,
+    stdio: ['ignore', fd, fd],
+    windowsHide: true,
+  });
+  child.unref();
+  if (fd !== 'ignore') { try { closeSync(fd); } catch { /* ignore */ } }
+  for (let i = 0; i < 25; i += 1) {
+    await sleep(1000);
+    const s2 = await connStatus(st);
+    if (s2.running) return s2;
+  }
+  return { running: false, selfShort: '', peers: [], peerConnected: false, error: '启动后 25 秒本地接口还没起来' };
+}
+
+async function stStop(st) {
+  const key = await stApiKey(st);
+  try {
+    await fetch(st.gui + '/rest/system/shutdown', {
+      method: 'POST',
+      headers: { 'X-API-Key': key },
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch { /* 已经没在跑就算了 */ }
+  for (let i = 0; i < 10; i += 1) {
+    await sleep(500);
+    const s2 = await connStatus(st);
+    if (!s2.running) return { running: false, peers: [], peerConnected: false };
+  }
+  return await connStatus(st);
+}
+
+/* ---------- HTTP ---------- */
+
 function sendJson(res, code, body) {
   res.statusCode = code;
   res.setHeader('content-type', 'application/json; charset=utf-8');
@@ -78,7 +228,10 @@ async function readBody(req) {
 }
 
 export function apply(ctx, config = {}) {
-  const cfg = defaults(config);
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh');
+  const merged = { ...loadUserConfig(home), ...config };
+  const cfg = defaults(merged);
+  const st = stDefaults(merged, home);
 
   if (typeof ctx.inject !== 'function') {
     console.warn('[dsh-sync] 宿主不支持 ctx.inject，路由未注册');
@@ -92,8 +245,33 @@ export function apply(ctx, config = {}) {
     reg('/api/dsh-sync/status', 'exact', async (req, res) => {
       const state = await readState(cfg);
       const packs = await listPackages(cfg);
-      sendJson(res, 200, { ok: true, config: cfg, state, packages: packs.slice(0, 5) });
+      const conn = await connStatus(st);
+      sendJson(res, 200, { ok: true, config: cfg, state, packages: packs.slice(0, 5), conn });
     }, 'status');
+
+    reg('/api/dsh-sync/conn', 'exact', async (req, res) => {
+      sendJson(res, 200, { ok: true, conn: await connStatus(st) });
+    }, 'conn');
+
+    reg('/api/dsh-sync/connect', 'exact', async (req, res) => {
+      if ((req.method || 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      try {
+        const conn = await stStart(st);
+        sendJson(res, 200, { ok: !conn.error, conn, error: conn.error });
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      }
+    }, 'connect');
+
+    reg('/api/dsh-sync/disconnect', 'exact', async (req, res) => {
+      if ((req.method || 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      try {
+        const conn = await stStop(st);
+        sendJson(res, 200, { ok: !conn.running, conn });
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      }
+    }, 'disconnect');
 
     reg('/api/dsh-sync/export', 'exact', async (req, res) => {
       if ((req.method || 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });

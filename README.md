@@ -1,23 +1,53 @@
 # dsh-plugin-sync
 
-给 DeepSeek Harness（DSH）用的「双端同步」插件：在左边栏多一个 **双端同步** 按钮，把「这台机器的鱼社存档」打包、校验后放进中转盘，另一台机器再把它收下来，实现 **一条鱼、一份记忆、两台机器手动交接**。
+给 DeepSeek Harness（DSH）用的 **双端同步** 插件：在左边栏多一个「双端同步」按钮，把**鱼社存档**打包、校验后放进中转盘，另一台机器再收下来，实现 **一条鱼、一份记忆、两台机器手动交接**。
 
-## 它做什么
+> 一句话：**只管「鱼社那条鱼的数据」，不管插件本身，也不管别的插件的数据。**
 
-- **导出到中转盘**：把本机鱼社存档（`~/.dsh/storages/dsh-yushe`）打包成 `yushe-<时间>.tar.gz` + 校验文件，放进中转盘。只读，不改本机数据。
-- **从中转盘恢复**：拿中转盘里最新的包覆盖本机存档，覆盖前自动备份，可回滚。
-- 包与包之间靠 **Syncthing** 自动走网络同步，不需要数据线。
+## 它同步什么
+
+只同步一个目录：`~/.dsh/storages/dsh-yushe`（鱼社存档），共 **19 个文件**：
+
+| 内容 | 文件 |
+| --- | --- |
+| 鱼池 / 当前这条鱼 | `pond.json`、`life/fish-*.json` |
+| 鱼社内部的记忆 | `memory/fish-*.json`、`memory/fish-*.prev.json` |
+| 日记 / 周记 / 草稿 | `drafts.json` |
+| 足迹、看过的内容 | `footprints.json`、`seen-fish-*.json`、`probes.jsonl`、`roam/probe-*/*` |
+| 零花钱、上网习惯、提示 | `allowance.json`、`habits.json`、`tips.json`、`official.json` |
+| B站 互动缓存 | `bili/<uid>/acts.json`、`dms.json`、`inbox.json`、`bili-read.json` |
+
+**不含** `bili_credential.json`（B站 登录凭证）——凭证是设备级的，每台自己扫码登录，不跟着包走。
+
+## 它不同步什么
+
+| 东西 | 位置 | 为什么不跟着走 |
+| --- | --- | --- |
+| DSH 长期记忆（memory-evolve 那套） | `~/.dsh/memories` | 属于 DSH 本体，不在鱼社存档里 |
+| 插件本体（鱼社、大飞鱼、moony…） | `profiles/*/node_modules` | 插件走 GitHub 安装，不靠存档搬 |
+| 大飞鱼接 QQ 的设置 | `~/.dsh/dsh-dafeiyu/user-settings.json` | 属于 QQ 侧配置 |
+| QQ 网关（NapCat 那套）配置 | `~/.dsh/qq-moony/config.json` | 同上，且含密钥 |
+| 聊天会话记录 | `~/.dsh/sessions` | 设备本地 |
+| B站 登录凭证 | `bili_credential.json` | 设备级，各扫各的 |
+
+## 跟哪些插件有关系
+
+本插件不依赖它们运行，但它们是「鱼社这套体验」的邻居，分工如下：
+
+- **dsh-plugin-yushe（鱼社）** —— 本插件同步的**就是它的存档**。鱼社负责养鱼，本插件负责把鱼搬走。
+- **dsh-memory-evolve** —— 管 DSH 的长期记忆（`~/.dsh/memories`）。**不跟包走**，换机器后记忆是另一份。
+- **dsh-dafeiyu（大飞鱼接 QQ）** / **dsh-qq-moony（QQ 网关）** —— 让鱼在 QQ 里说话。配置**不跟包走**，两台各自配。
+- **其他插件**（宠物、壁纸引擎等）—— 与本插件无关。
+
+所以：**插件从 GitHub 装，数据用本插件搬**，两边各管一段。
 
 ## 安装
 
-需要 DSH 已装好并能启动。插件是标准 DSH bundle（`dsh.bundle.patch` + `dsh.client`）。
-
 ```bash
-# 从 release 里的 tgz 安装
 dsh plugin install ./dsh-plugin-sync-0.1.1.tgz
 ```
 
-或在 DSH 的「插件」页面选择本地 tgz 安装。装完刷新页面，左边栏会出现「双端同步」。
+或在 DSH 的「插件」页面选择本地 tgz 安装。装完刷新页面（F5 即可，不用重启 DSH），左边栏会出现「双端同步」。
 
 ## 用法（四步）
 
@@ -25,6 +55,8 @@ dsh plugin install ./dsh-plugin-sync-0.1.1.tgz
 2. 等包同步到另一台（两边 Syncthing 都开着，同一 WiFi 下几秒）。
 3. 在「你要接手的那台」，先在鱼社里让鱼「歇着」，再点 **从中转盘恢复**。
 4. 接手的那台成为活的；原来那台把鱼社停掉（或让鱼歇着），别两边同时开。
+
+两台机器不能同时养同一条鱼——所以用「导出 / 恢复」来交接，而不是实时同步。
 
 ## 目录
 
@@ -34,7 +66,7 @@ dsh plugin install ./dsh-plugin-sync-0.1.1.tgz
 | 中转盘 | `~/.dsh/sync-transit` |
 | 备份 | `~/.dsh/sync-backup` |
 
-包是 **tar.gz 里套 `manifest.json` + `payload/`**，`manifest.json` 里带每个文件的 sha256，恢复前逐个校验。
+包是 **tar.gz 里套 `manifest.json` + `payload/`**，`manifest.json` 带每个文件的 sha256，恢复前逐个校验；恢复前自动备份，可回滚。
 
 ## 平台
 
@@ -43,7 +75,7 @@ dsh plugin install ./dsh-plugin-sync-0.1.1.tgz
 
 ## 版本
 
-- 0.1.1 — 加「刷新」按钮、最后刷新时间、包没到时的提示
+- **0.1.1** — 加「刷新」按钮、最后刷新时间、包没到时的提示；补全本文档
 - 0.1.0 — 首版：导出 / 恢复 / 校验 / 回滚
 
 ## License

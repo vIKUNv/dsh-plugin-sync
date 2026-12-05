@@ -126,6 +126,15 @@ window.__ModuleLoader__.load({
         h('div', { style: dim }, '把「这台机器的鱼社存档」打包寄出去，或者把「另一台机器寄来的存档」收到这台机器。两台机器不能同时养鱼，所以用导出/恢复来交接。'),
 
         h('div', { style: card },
+          h('b', null, '它管什么'),
+          h('div', { style: hint },
+            '只打包鱼社存档（', h('span', { style: code }, '~/.dsh/storages/dsh-yushe'), '，19 个文件）：鱼池、当前这条鱼、鱼社里的记忆、日记草稿、足迹、零花钱、上网习惯、B站互动缓存。'),
+          h('div', { style: hint },
+            h('b', null, '不管：'), 'DSH 长期记忆（', h('span', { style: code }, '~/.dsh/memories'), '）、插件本体、大飞鱼/QQ 网关的配置、聊天记录、B站登录凭证——这些不跟着包走，两台各自装、各自配。'),
+          h('div', { style: hint },
+            h('b', null, '和邻居的分工：'), '鱼社（dsh-plugin-yushe）负责养鱼，本插件负责把鱼搬走；插件本体从 GitHub 安装，不用存档搬。')),
+
+        h('div', { style: card },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
             h('div', null,
               h('div', null, h('b', null, '当前状态：'), actionText),

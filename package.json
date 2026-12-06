@@ -1,27 +1,32 @@
 {
-  "name": "dsh-plugin-sync",
-  "version": "0.2.1",
-  "private": true,
-  "description": "DSH 双端同步：左边栏按钮，把鱼社存档打包/校验/恢复（Windows 与 Linux 通用）",
-  "type": "module",
-  "exports": {
-    ".": "./index.js",
-    "./client": "./client.js"
-  },
-  "files": [
-    "index.js",
-    "client.js",
-    "sync-core.mjs",
-    "cordis.patch.yml",
-    "README.md",
-    "LICENSE"
-  ],
-  "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
-    }
-  }
+    "name":  "dsh-plugin-sync",
+    "version":  "0.2.5",
+    "private":  true,
+    "description":  "DSH 双端接力：鱼社存档在两台设备间搬运，并让鱼社与 QQ 两边记得同一份记忆（实时注入，不写中间文件）",
+    "type":  "module",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./client":  "./client.js"
+                },
+    "files":  [
+                  "index.js",
+                  "client.js",
+                  "sync-core.mjs",
+                  "cordis.patch.yml",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "LICENSE"
+              ],
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "immediately":  true,
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-ui-conversation"
+                                          ]
+                           }
+            }
 }

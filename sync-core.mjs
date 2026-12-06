@@ -89,9 +89,32 @@ async function manifestOf(root) {
   return { files, totalFiles: files.length, totalBytes: total };
 }
 
+/**
+ * 解析 --extra 参数：--extra memories=<dir>（可重复）
+ * 返回 [{ label, dir }]
+ */
+function parseExtras(raw) {
+  const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+  const out = [];
+  for (const item of list) {
+    const s = String(item);
+    const i = s.indexOf('=');
+    if (i <= 0) throw new Error(`--extra 格式应为 label=目录，收到: ${s}`);
+    const label = s.slice(0, i).trim();
+    const dir = resolve(s.slice(i + 1).trim());
+    if (!/^[a-zA-Z0-9_-]+$/.test(label)) throw new Error(`label 只能用字母数字下划线: ${label}`);
+    if (!existsSync(dir)) throw new Error(`多余来源目录不存在: ${dir}`);
+    out.push({ label, dir });
+  }
+  return out;
+}
+
 async function pack(opts) {
   const src = resolve(opts.source || '.');
   if (!existsSync(src)) throw new Error(`源目录不存在: ${src}`);
+  const primaryLabel = opts.label ? String(opts.label) : 'yushe';
+  const extras = parseExtras(opts.extra);
+  const all = [{ label: primaryLabel, dir: src }, ...extras];
   const state = await readState();
   const epoch = Number(state.epoch || 0) + 1;
   const staging = join(WORK, `stage-${epoch}`);
@@ -99,17 +122,28 @@ async function pack(opts) {
   const payload = join(staging, 'payload');
   await mkdir(payload, { recursive: true });
 
-  for (const f of await walk(src)) {
-    const dest = join(payload, f.rel.split('/').join(sep));
-    await mkdir(dirname(dest), { recursive: true });
-    await cp(f.full, dest);
+  const sources = [];
+  for (const s of all) {
+    const sub = join(payload, s.label);
+    await mkdir(sub, { recursive: true });
+    let files = 0;
+    let bytes = 0;
+    for (const f of await walk(s.dir)) {
+      const dest = join(sub, f.rel.split('/').join(sep));
+      await mkdir(dirname(dest), { recursive: true });
+      await cp(f.full, dest);
+      files += 1;
+      bytes += (await stat(f.full)).size;
+    }
+    sources.push({ label: s.label, path: s.dir, files, bytes });
   }
 
   const m = await manifestOf(payload);
   const manifest = {
-    version: 1, epoch, label: opts.label ? String(opts.label) : '',
+    version: 2, epoch, label: primaryLabel,
     source: src, host: process.env.COMPUTERNAME || process.env.HOSTNAME || '',
     createdAt: new Date().toISOString(), format: 'tar.gz',
+    sources,
     totalFiles: m.totalFiles, totalBytes: m.totalBytes, files: m.files,
   };
   await writeFile(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2));
@@ -124,7 +158,8 @@ async function pack(opts) {
 
   state.epoch = epoch; state.lastAction = 'packed'; state.lastPackage = pkg;
   await writeState(state);
-  console.log(`[pack] ok epoch=${epoch} files=${manifest.totalFiles} bytes=${manifest.totalBytes} sha256=${pkgHash.slice(0, 16)}`);
+  const brief = sources.map((s) => `${s.label}:${s.files}个/${s.bytes}B`).join(' + ');
+  console.log(`[pack] ok epoch=${epoch} files=${manifest.totalFiles} bytes=${manifest.totalBytes} (${brief}) sha256=${pkgHash.slice(0, 16)}`);
   return { ok: true, epoch, package: pkg, sha256: pkgHash, manifest };
 }
 
@@ -161,46 +196,101 @@ async function verify(opts) {
   return { ok, reason: ok ? 'ok' : 'verify-failed', epoch: manifest.epoch, files: manifest.totalFiles, bytes: manifest.totalBytes, details: problems, extracted: dest, manifest };
 }
 
+/** 解析「label=目录」形式的多目标参数 */
+function parsePairs(raw, what) {
+  const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+  const out = new Map();
+  for (const item of list) {
+    const s = String(item);
+    const i = s.indexOf('=');
+    if (i <= 0) throw new Error(`${what} 格式应为 label=目录，收到: ${s}`);
+    out.set(s.slice(0, i).trim(), resolve(s.slice(i + 1).trim()));
+  }
+  return out;
+}
+
 async function install(opts) {
   const check = await verify(opts);
   if (!check.ok) throw new Error(`包校验失败: ${check.reason}`);
   const state = await readState();
   const epoch = Number(check.epoch);
-  const target = resolve(opts.target || '');
   const backupRoot = resolve(opts.backup || join(WORK, 'backups'));
   await mkdir(backupRoot, { recursive: true });
-  const backupPath = join(backupRoot, `epoch-${epoch}`);
-  const had = existsSync(target);
-  if (had && existsSync(backupPath)) await rm(backupPath, { recursive: true, force: true });
-  try {
-    if (had) await rename(target, backupPath);
-    else await mkdir(dirname(target), { recursive: true });
-    await mkdir(dirname(target), { recursive: true });
-    await rename(join(check.extracted, 'payload'), target);
-    await rm(check.extracted, { recursive: true, force: true });
+  const payloadDir = join(check.extracted, 'payload');
+  const primaryTarget = resolve(opts.target || '');
+  const extraTargets = parsePairs(opts['extra-target'], '--extra-target');
 
-    const after = await manifestOf(target);
-    const want = new Map(check.manifest.files.map((f) => [f.path, f.sha256]));
-    let bad = 0;
-    for (const a of after.files) {
-      if (!want.has(a.path)) { bad++; console.log(`  多出: ${a.path}`); continue; }
-      if (want.get(a.path) !== a.sha256) { bad++; console.log(`  不符: ${a.path}`); }
-      want.delete(a.path);
+  const sources = Array.isArray(check.manifest.sources) && check.manifest.sources.length
+    ? check.manifest.sources
+    : [{ label: '', path: '', files: check.manifest.totalFiles, bytes: check.manifest.totalBytes }];
+
+  const plan = sources.map((s, idx) => {
+    const label = s.label || '';
+    let target;
+    if (!label || idx === 0) target = primaryTarget;
+    else {
+      target = extraTargets.get(label);
+      if (!target) throw new Error(`包里还有「${label}」，请用 --extra-target ${label}=<目录> 指定它还原到哪`);
     }
-    for (const missing of want.keys()) { bad++; console.log(`  缺: ${missing}`); }
+    if (!target) throw new Error('缺少 --target');
+    return {
+      label,
+      target,
+      from: label ? join(payloadDir, label) : payloadDir,
+      backupPath: join(backupRoot, `epoch-${epoch}`, label || 'payload'),
+      had: existsSync(target),
+    };
+  });
+
+  const restoreList = [];
+  try {
+    for (const p of plan) {
+      if (p.backupPath && existsSync(p.backupPath)) await rm(p.backupPath, { recursive: true, force: true });
+      await mkdir(dirname(p.backupPath), { recursive: true });
+      await mkdir(dirname(p.target), { recursive: true });
+      if (p.had) await rename(p.target, p.backupPath);
+      restoreList.push(p);
+      await rename(p.from, p.target);
+    }
+
+    // 装完复核：每个 label 只核对自己的那部分
+    let bad = 0;
+    for (const p of plan) {
+      const prefix = p.label ? `${p.label}/` : '';
+      const want = new Map();
+      for (const f of check.manifest.files) {
+        if (prefix && !String(f.path).startsWith(prefix)) continue;
+        const rel = prefix ? String(f.path).slice(prefix.length) : String(f.path);
+        want.set(rel, f.sha256);
+      }
+      const after = await manifestOf(p.target);
+      for (const a of after.files) {
+        if (!want.has(a.path)) { bad++; console.log(`  多出: ${a.path}`); continue; }
+        if (want.get(a.path) !== a.sha256) { bad++; console.log(`  不符: ${a.path}`); }
+        want.delete(a.path);
+      }
+      for (const missing of want.keys()) { bad++; console.log(`  缺: ${missing}`); }
+    }
     if (bad) throw new Error(`装完复核不通过（${bad} 处）`);
+
+    await rm(check.extracted, { recursive: true, force: true });
 
     const backups = (await readdir(backupRoot)).filter((n) => n.startsWith('epoch-')).sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
     for (const old of backups.slice(3)) await rm(join(backupRoot, old), { recursive: true, force: true });
 
-    state.epoch = epoch; state.lastAction = 'installed'; state.lastPackage = resolve(opts.package || opts.packagePath); state.lastTarget = target;
+    state.epoch = epoch; state.lastAction = 'installed';
+    state.lastPackage = resolve(opts.package || opts.packagePath);
+    state.lastTarget = primaryTarget;
     await writeState(state);
-    console.log(`[install] ok epoch=${epoch} files=${after.totalFiles} backup=${backupPath}`);
-    return { ok: true, epoch, target, backup: backupPath, files: after.totalFiles };
+    const brief = plan.map((p) => `${p.label || 'payload'}→${p.target}`).join(' + ');
+    console.log(`[install] ok epoch=${epoch} files=${check.manifest.totalFiles} (${brief}) backup=${join(backupRoot, `epoch-${epoch}`)}`);
+    return { ok: true, epoch, target: primaryTarget, files: check.manifest.totalFiles, sources: plan.map((p) => ({ label: p.label, target: p.target })) };
   } catch (e) {
     console.log(`[install] 失败，回滚: ${e.message}`);
-    await rm(target, { recursive: true, force: true });
-    if (had && existsSync(backupPath)) await rename(backupPath, target);
+    for (const p of restoreList.reverse()) {
+      try { await rm(p.target, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { if (p.had && existsSync(p.backupPath)) await rename(p.backupPath, p.target); } catch { /* ignore */ }
+    }
     await rm(check.extracted, { recursive: true, force: true });
     throw e;
   }

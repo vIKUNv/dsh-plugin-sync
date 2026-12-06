@@ -129,13 +129,23 @@ window.__ModuleLoader__.load({
       const [loadedAt, setLoadedAt] = React.useState(null);
       const [pairId, setPairId] = React.useState('');
       const [keepDraft, setKeepDraft] = React.useState('');
+      const [mem, setMem] = React.useState(null);
+      const [noteDraft, setNoteDraft] = React.useState('');
+      const [transitDraft, setTransitDraft] = React.useState('');
+
+      const loadMem = React.useCallback(() => {
+        fetch('/api/dsh-sync/memory', { headers: { accept: 'application/json' } })
+          .then((r) => r.json())
+          .then((d) => setMem(d))
+          .catch(() => {});
+      }, []);
 
       const load = React.useCallback(() => {
         fetch('/api/dsh-sync/status', { headers: { accept: 'application/json' } })
           .then((r) => r.json())
-          .then((d) => { setSt(d); setLoadedAt(new Date()); })
+          .then((d) => { setSt(d); setLoadedAt(new Date()); loadMem(); })
           .catch(() => {});
-      }, []);
+      }, [loadMem]);
 
       React.useEffect(() => {
         load();
@@ -221,6 +231,52 @@ window.__ModuleLoader__.load({
           .finally(() => { setBusy(''); load(); });
       };
 
+      const CLOUD_RE = /(onedrive|坚果云|nutstore|百度网盘|baidunetdisk|dropbox|icloud|google\s?drive|googledrive|微云|weiyun|阿里云盘|aliyundrive|夸克|quark|天翼云|115网盘)/i;
+
+      const saveTransit = () => {
+        const v = String(transitDraft || (st && st.transitPath) || '').trim();
+        if (!v) { setMsg('先填个目录'); return; }
+        const risky = CLOUD_RE.test(v);
+        const ok = window.confirm(
+          (risky ? '⚠ 这个目录看起来会被云盘自动上传：\n' + v + '\n\n包里有你的记忆和存档，放到云盘同步夹等于传上网。\n确定还要换吗？\n\n' : '') +
+          '把中转盘换到：\n' + v + '\n\n旧目录里的包会复制过去（不删原文件）。\n' +
+          '同步开着的话，Syncthing 的文件夹路径会一起改；没开的话下次点「开始连接」自动改。');
+        if (!ok) return;
+        setBusy('transit');
+        post('settings', { transit: v, keepPackages: limits.packages, keepBackups: limits.backups })
+          .then((j) => {
+            if (!j.ok) { setMsg('失败：' + (j.error || '未知错误')); return; }
+            const t = j.transit || {};
+            let m = `中转盘已改为 ${t.to || v}`;
+            if (t.moved) m += `，复制了 ${t.moved} 个文件`;
+            if (t.folderUpdate && t.folderUpdate.ok === false) m += `；Syncthing 还没改（${t.folderUpdate.reason}）`;
+            setMsg(m);
+            setTransitDraft('');
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => { setBusy(''); load(); });
+      };
+
+      const memAction = (action, text) => {
+        setBusy('mem');
+        setMsg('');
+        fetch('/api/dsh-sync/memory', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action, text }),
+        })
+          .then((r) => r.json())
+          .then((j) => {
+            if (!j.ok) { setMsg('失败：' + (j.error || '未知错误')); return; }
+            setMsg(action === 'sync' ? '已把她的状态写进接力笔记'
+              : action === 'note' ? '已记下这一条'
+                : '接力笔记准备好了');
+            setNoteDraft('');
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => { setBusy(''); loadMem(); });
+      };
+
       const copyText = (text, okMsg) => {
         const fallback = () => {
           try {
@@ -248,8 +304,8 @@ window.__ModuleLoader__.load({
       const connText = conn.peerConnected ? '已连接' : (conn.running ? '本机已开，等另一台' : '未连接');
 
       return h('div', { style: { ...box, height: '100%', overflowY: 'auto', boxSizing: 'border-box' } },
-        h('h2', { style: { margin: '0 0 4px', fontSize: 20 } }, '双端同步'),
-        h('div', { style: dim }, '把「这台机器的鱼社存档」打包寄出去，或者把「另一台机器寄来的存档」收到这台机器；两台用导出/恢复来交接，所以两边不会同时养同一条鱼。'),
+        h('h2', { style: { margin: '0 0 4px', fontSize: 20 } }, '双端接力'),
+        h('div', { style: dim }, '两件事：①把鱼社存档在电脑和手机之间搬来搬去；②留一份「她现在怎么样、最近聊了啥」的接力笔记，让 QQ 里的她也接得上。'),
 
         // ── 一句话状态 + 刷新
         h('div', { style: { ...card, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' } },
@@ -300,6 +356,44 @@ window.__ModuleLoader__.load({
 
           h('div', { style: { ...hint, marginTop: 8, ...warn } },
             '同一个鱼池只能在一台机器上「活着」：搬完记得让原来那台把鱼社停掉，别两边同时开。')),
+
+        // ── 中转盘位置
+        h(Section, {
+          title: '中转盘位置',
+          info: h('span', null,
+            '中转盘 = 两台设备之间放包的地方，默认在各台的 ',
+            h('span', { style: code }, '.dsh/sync-transit'),
+            '。两台可以不一样，只要 Syncthing 认同一个文件夹就行。',
+            h('br'),
+            h('b', null, '换位置时会：'), '建好目录（带 .stfolder 标记）→ 把旧包复制过去（不删原文件）→ 把 Syncthing 的文件夹路径也改过去。同步没开着的话，下次点「开始连接」会自动改。'),
+        },
+          h('div', { style: dim }, '现在：', h('span', { style: code }, (st && st.transitPath) || '…')),
+          h('div', { style: hint },
+            st && st.transitMismatch
+              ? h('span', { style: warn }, '⚠ 插件和 Syncthing 指的不是同一个目录，点一次「开始连接」会自动纠正')
+              : (st && st.syncthingFolderPath
+                ? ('Syncthing 那边：' + st.syncthingFolderPath + '（一致）')
+                : '同步没在跑，暂时看不到 Syncthing 那边的路径')),
+          h('div', { style: { marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              style: {
+                flex: '1 1 320px', minWidth: 0, padding: '8px 10px', borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))',
+                background: 'transparent', color: 'inherit', fontSize: 13,
+                fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+              },
+              placeholder: '例如 D:\\dsh-sync',
+              value: transitDraft !== '' ? transitDraft : ((st && st.transitPath) || ''),
+              onChange: (e) => setTransitDraft(e.target.value),
+            }),
+            h('button', {
+              style: btn,
+              disabled: busy === 'transit',
+              onClick: saveTransit,
+            }, busy === 'transit' ? '保存中…' : '保存位置')),
+          CLOUD_RE.test(String(transitDraft || (st && st.transitPath) || ''))
+            ? h('div', { style: { ...hint, ...warn } }, '⚠ 这个路径看起来会被云盘同步（记忆和存档会传上网）')
+            : null),
 
         // ── 配对
         h(Section, {
@@ -377,13 +471,13 @@ window.__ModuleLoader__.load({
               h('button', { style: btn, disabled: !!busy, onClick: doExport },
                 busy === 'export' ? '导出中…' : '导出到中转盘'),
               h('div', { style: hint },
-                '只读操作。包会留在中转盘里，靠同步送到另一台；',
+                '只读操作。包里装的是「鱼社存档 + 记忆」，一次搬全；',
                 `本地只留最近 ${limits.packages} 个包。`)),
             h('div', { style: { flex: '1 1 300px' } },
               h('button', { style: { ...btn, ...warn }, disabled: !!busy, onClick: () => doImport(false) },
                 busy === 'import' ? '恢复中…' : '从中转盘恢复'),
               h('div', { style: hint },
-                h('span', { style: warn }, '会覆盖本机存档'),
+                h('span', { style: warn }, '会覆盖本机的鱼社存档和记忆'),
                 '，开始前自动备份到 ',
                 h('span', { style: code }, (st && st.config && st.config.backup) || '-'),
                 `；只留最近 ${limits.backups} 份备份。`)))),
@@ -442,6 +536,54 @@ window.__ModuleLoader__.load({
         h('div', { style: { ...hint, marginTop: 10 } },
           '这边有、另一台没有？先等十几秒再点「刷新全部」；还不出现就是另一台的同步没开，让它点一下「开始连接」。'),
 
+        // ── 记忆接力
+        h(Section, {
+          title: '记忆接力（她在 QQ 那边也接得上）',
+          info: h('span', null,
+            '这份笔记放在中转盘里，两台设备自动同步。',
+            h('br'),
+            h('b', null, '① 一键准备好：'), '建好文件夹和笔记模板（已经有的不会覆盖）。',
+            h('br'),
+            h('b', null, '② 现在刷新状态：'), '把她的心情、最近发生的事、最近一篇日记写进笔记（平时每小时自动刷一次）。',
+            h('br'),
+            h('b', null, '③ 记一条：'), '手动补一句「刚才聊了啥」，让另一边接得上。'),
+        },
+          h('div', { style: dim },
+            '笔记：',
+            h('span', { style: code }, (mem && mem.path) || '…')),
+          h('div', { style: { ...dim, marginTop: 2 } },
+            mem && mem.exists
+              ? ('最近更新：' + (mem.updatedAt ? fmtTime(mem.updatedAt) : '未知') + '；最近聊的 ' + (mem.recent ? mem.recent.length : 0) + ' 条')
+              : '还没有这份笔记，点「一键准备好」'),
+          h('div', { style: { marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('button', { style: btn, disabled: !!busy, onClick: () => memAction('init') }, '一键准备好'),
+            h('button', { style: btn, disabled: !!busy, onClick: () => memAction('sync') }, '现在刷新状态')),
+          h('div', { style: { marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              style: {
+                flex: '1 1 320px', minWidth: 0, padding: '8px 10px', borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))',
+                background: 'transparent', color: 'inherit', fontSize: 13,
+              },
+              placeholder: '刚才聊了啥？一句话，比如「主人说明天去爬山」',
+              value: noteDraft,
+              onChange: (e) => setNoteDraft(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter' && noteDraft.trim()) memAction('note', noteDraft.trim()); },
+            }),
+            h('button', {
+              style: btn,
+              disabled: busy === 'mem' || !noteDraft.trim(),
+              onClick: () => memAction('note', noteDraft.trim()),
+            }, '记一条')),
+          mem && mem.recent && mem.recent.length
+            ? h('div', { style: { marginTop: 12 } },
+              h('div', { style: dim }, h('b', null, '最近聊的：')),
+              mem.recent.map((r, i) => h('div', {
+                key: 'r' + i,
+                style: { ...dim, padding: '3px 0', borderTop: i ? '1px solid var(--dsw-alias-border, rgba(0,0,0,.06))' : 'none' },
+              }, r)))
+            : null),
+
         // ── 它管什么
         h(Section, { title: '它管什么' },
           h('div', { style: hint },
@@ -472,7 +614,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_KEY }, SyncPage));
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_KEY, order: 5, label: () => '双端同步',
+          name: 'sidebar.panellist', id: PANEL_KEY, order: 5, label: () => '双端接力',
         }, SyncGlyph));
       },
     };

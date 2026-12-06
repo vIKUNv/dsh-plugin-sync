@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { hostname, homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cp, mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
 
 export const name = 'dsh-sync';
 
@@ -17,6 +17,7 @@ function defaults(config = {}) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
   return {
     source: config.source || join(home, 'storages', 'dsh-yushe'),
+    memories: config.memories || join(home, 'memories'),
     transit: config.transit || join(home, 'sync-transit'),
     backup: config.backup || join(home, 'sync-backup'),
     work: config.work || join(home, 'sync-work'),
@@ -130,7 +131,14 @@ async function listPackages(cfg) {
       const s = await stat(p);
       let meta = null;
       try { meta = JSON.parse(readFileSync(p + '.meta.json', 'utf8')); } catch { /* 老包没有 meta */ }
-      rows.push({ name: n, size: s.size, at: s.mtime.toISOString(), host: (meta && meta.host) || '' });
+      rows.push({
+        name: n,
+        size: s.size,
+        at: s.mtime.toISOString(),
+        host: (meta && meta.host) || '',
+        // 打包那一刻本机数据的新鲜度：用来判断“这个包比本机现在旧”
+        storageNewestAt: meta && meta.storageNewestAt ? Number(meta.storageNewestAt) : 0,
+      });
     }
     rows.sort((a, b) => (a.at < b.at ? 1 : -1));
     return rows;
@@ -224,6 +232,66 @@ function limitsOf(work) {
     packages: clampInt(s.keepPackages, 1, 20, KEEP_PACKAGES),
     backups: clampInt(s.keepBackups, 1, 10, KEEP_BACKUPS),
   };
+}
+
+/** 中转盘现在用哪个路径：设置里改过就用设置，否则用默认 */
+function transitOf(cfg) {
+  const s = readSettings(cfg.work);
+  return (s && typeof s.transit === 'string' && s.transit.trim()) ? resolve(s.transit.trim()) : cfg.transit;
+}
+
+/** Syncthing 要求文件夹路径存在，且里面有 .stfolder 标记 */
+function ensureStFolder(dir) {
+  mkdirIfNeeded(dir);
+  const mark = join(dir, '.stfolder');
+  if (!existsSync(mark)) {
+    try { mkdirIfNeeded(mark); } catch { /* Syncthing 自己也会补 */ }
+  }
+}
+
+/** 读 Syncthing 那边这个文件夹配在哪（没在跑就返回空） */
+async function folderPathOf(st, folderId) {
+  try {
+    const config = await stReq(st, 'GET', '/rest/config');
+    const f = (config.folders || []).find((x) => x.id === folderId);
+    return f ? f.path : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 把 Syncthing 的文件夹路径改到 dir（同步没在跑就跳过，返回 skipped） */
+async function setFolderPath(st, folderId, dir) {
+  try {
+    const config = await stReq(st, 'GET', '/rest/config');
+    const f = (config.folders || []).find((x) => x.id === folderId);
+    if (!f) return { ok: false, reason: 'no-folder' };
+    if (f.path === dir) return { ok: true, changed: false, path: dir };
+    f.path = dir;
+    await stReq(st, 'PUT', '/rest/config/folders/' + folderId, f);
+    return { ok: true, changed: true, path: dir };
+  } catch (e) {
+    return { ok: false, reason: String((e && e.message) || e) };
+  }
+}
+
+/** 把旧中转盘里的包搬到新位置（只在切换路径时用） */
+async function migrateTransitFiles(from, to) {
+  if (!from || !to || resolve(from) === resolve(to)) return 0;
+  let names = [];
+  try { names = await readdir(from); } catch { return 0; }
+  let moved = 0;
+  for (const n of names) {
+    if (n === '.stfolder' || n === '.stversions' || n === '.stignore') continue;
+    const src = join(from, n);
+    const dst = join(to, n);
+    try {
+      await mkdir(to, { recursive: true });
+      await cp(src, dst, { recursive: true, errorOnExist: false, force: true });
+      moved += 1;
+    } catch { /* 单个失败不影响整体 */ }
+  }
+  return moved;
 }
 
 function readSelfCache(work) {
@@ -539,7 +607,127 @@ async function stStop(st, work) {
   return after;
 }
 
-/* ---------- HTTP ---------- */
+/* ---------- 记忆接力：把「她现在怎么样」写成一份两台设备都能读的笔记 ---------- */
+
+const RELAY_FILE = 'recent.md';
+const MARK_CHAT = ['<!-- RECENT-CHAT:START -->', '<!-- RECENT-CHAT:END -->'];
+const MARK_FISH = ['<!-- FISH-STATUS:START -->', '<!-- FISH-STATUS:END -->'];
+
+function relayDir(cfg) { return join(cfg.transit, 'cross'); }
+function relayPath(cfg) { return join(relayDir(cfg), RELAY_FILE); }
+
+function relayTemplate() {
+  return [
+    '# 跨设备接力 · 最近的事',
+    '',
+    '> 这份文件放在中转盘里，两台设备自动同步。两边都读它、都往里写，换到另一边问也能接上。',
+    '',
+    '---',
+    '',
+    MARK_CHAT[0],
+    MARK_CHAT[1],
+    '',
+    '---',
+    '',
+    MARK_FISH[0],
+    MARK_FISH[1],
+    '',
+  ].join('\n');
+}
+
+function readTextFile(p) {
+  try { return readFileSync(p, 'utf8').replace(/^\uFEFF/, ''); } catch { return null; }
+}
+
+/** 取某个标记块里的内容（不含标记本身） */
+function blockOf(text, [start, end]) {
+  const a = text.indexOf(start);
+  const b = text.indexOf(end);
+  if (a < 0 || b < a) return null;
+  return text.slice(a + start.length, b);
+}
+
+/** 用新内容替换标记块（没有就追加一个） */
+function setBlock(text, [start, end], inner) {
+  const a = text.indexOf(start);
+  const b = text.indexOf(end);
+  const block = start + '\n' + inner.replace(/^\n+|\n+$/g, '') + '\n' + end;
+  if (a >= 0 && b > a) return text.slice(0, a) + block + text.slice(b + end.length);
+  return text.replace(/\s*$/, '') + '\n\n' + block + '\n';
+}
+
+/** 鱼社里她现在什么样：心情、精力、兴趣、最近事件、最近日记 */
+async function fishSnapshot(cfg) {
+  let lifeDir = null;
+  let memDir = null;
+  try {
+    const lifeNames = (await readdir(join(cfg.source, 'life'))).filter((n) => /^fish-.*\.json$/.test(n)).sort();
+    if (lifeNames.length) lifeDir = join(cfg.source, 'life', lifeNames[lifeNames.length - 1]);
+  } catch { /* 没有就算了 */ }
+  try {
+    const memNames = (await readdir(join(cfg.source, 'memory'))).filter((n) => /^fish-.*\.json$/.test(n)).sort();
+    if (memNames.length) memDir = join(cfg.source, 'memory', memNames[memNames.length - 1]);
+  } catch { /* 没有就算了 */ }
+  if (!lifeDir) return { ok: false, error: '没找到鱼社存档（这台机器还没养鱼？）' };
+  const readJson = (p) => { try { return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; } };
+  const life = readJson(lifeDir) || {};
+  const mem = memDir ? (readJson(memDir) || {}) : {};
+  const name = mem.name || mem.fishName || '泥泥';
+  const mood = Number(life.mood ?? 0);
+  const energy = Number(life.energy ?? 0);
+  const events = Array.isArray(life.events) ? life.events.slice(-6) : [];
+  const kept = Array.isArray(mem.items) ? mem.items.slice(-4) : (Array.isArray(mem.memories) ? mem.memories.slice(-4) : []);
+  const diary = Array.isArray(life.diary) ? life.diary.slice(-1) : [];
+  const interests = life.growth && life.growth.interests ? Object.keys(life.growth.interests).slice(0, 3) : [];
+
+  const moodWord = mood >= 80 ? '心情很好' : mood >= 55 ? '心情还行' : mood >= 30 ? '有点闷' : '心情不太好';
+  const energyWord = energy >= 70 ? '精神饱满' : energy >= 40 ? '有点累' : '快没电了';
+
+  const lines = [];
+  lines.push(`【你是谁】${name}，一条${life.growth?.type || '小'}泥鳅，住在主人家。说话短、口语、爱用生活里的东西打比方，句尾常带「呀、啦、嘛」，爱加一个小泡泡「~」。`);
+  lines.push(`【现在的状态】${moodWord}（心情 ${Math.round(mood)}/100，${energyWord} ${Math.round(energy)}/100）。`);
+  if (interests.length) lines.push(`【最近喜欢】${interests.join('、')}。`);
+  const merged = [];
+  for (const e of events) {
+    const t = String((e && e.text) || '').trim();
+    if (!t) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.text === t) last.n += 1;
+    else merged.push({ text: t, n: 1 });
+  }
+  if (merged.length) {
+    lines.push('【最近发生】');
+    for (const m of merged) lines.push(`- ${m.text}${m.n > 1 ? ` ×${m.n}` : ''}`);
+  }
+  if (kept.length) {
+    lines.push('【你记着的】');
+    for (const m of kept) {
+      const t = typeof m === 'string' ? m : (m && (m.text || m.what)) || '';
+      if (t) lines.push(`- ${String(t).slice(0, 60)}`);
+    }
+  }
+  if (diary.length) {
+    const d = diary[0];
+    const t = typeof d === 'string' ? d : (d && (d.text || d.content)) || '';
+    if (t) lines.push(`【最近一篇日记】${String(t).slice(0, 200)}`);
+  }
+  lines.push('（这些是你自己的近况。聊天时可以自然带出来，别像报告一样复述，也别报数字。）');
+  return { ok: true, block: lines.join('\n'), mood: Math.round(mood), energy: Math.round(energy), name };
+}
+
+/** 最近聊的几条（新的在前，最多 10 条） */
+function recentEntries(text, limit = 10) {
+  const inner = blockOf(text, MARK_CHAT) || '';
+  return inner.split('\n').map((s) => s.trim()).filter((s) => s.startsWith('- ')).slice(-limit).reverse();
+}
+
+function pushRecent(text, line, limit = 10) {
+  const inner = blockOf(text, MARK_CHAT) || '';
+  const rows = inner.split('\n').map((s) => s.trim()).filter((s) => s.startsWith('- '));
+  rows.push(line);
+  const keep = rows.slice(-limit);
+  return setBlock(text, MARK_CHAT, keep.join('\n'));
+}
 
 function sendJson(res, code, body) {
   res.statusCode = code;
@@ -555,12 +743,171 @@ async function readBody(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return {}; }
 }
 
+/* ------------------------------------------------------------------ *
+ * 记忆互通（0.2.5）：让 QQ 那边的她，每轮开口前都读到鱼社这边最新的记忆。
+ *
+ * 做法跟正常记忆一样：挂一个"拼系统提示词"的时机，现读现算现注入。
+ * 不写中间文件、不定时、不常驻；只在 QQ 那个工作区的会话里生效。
+ * ------------------------------------------------------------------ */
+
+const BRIDGE_DAY = (iso) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+
+const BRIDGE_ONE = (s, max = 300) => {
+  let t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  if (t.length > max) t = t.slice(0, max) + '…';
+  return t;
+};
+
+/** 把她的记忆渲染成一段可注入的文字（原样搬，不摘要、不编造） */
+function renderFishMemory(raw) {
+  const mem = JSON.parse(raw);
+  const out = [];
+  out.push('## 你的记忆（鱼社那边实时同步过来的）');
+  out.push('');
+  out.push('下面是你——泥泥——在鱼社那边自己记下来的事，原样搬过来了。');
+  out.push('跟主人（亓兀）聊天时这些算你"想得起来"的事：别当陌生资料，也别一口咬定"我不记得"。');
+  out.push('含糊的地方就说得含糊一点，别编细节。');
+  out.push('');
+
+  const told = Array.isArray(mem.told) ? mem.told : [];
+  if (told.length) {
+    out.push('### 主人让我记住的');
+    for (const t of told) out.push(`- ${BRIDGE_ONE(t.text, 120)}${t.due ? `（到期 ${t.due}）` : ''}`);
+    out.push('');
+  }
+
+  const beliefs = Array.isArray(mem.beliefs) ? mem.beliefs : [];
+  if (beliefs.length) {
+    out.push('### 我怎么看人看事');
+    for (const b of beliefs) {
+      const tag = b.status && b.status !== '生效' ? `（${b.status}）` : '';
+      out.push(`- ${BRIDGE_ONE(b.text, 120)}${tag}`);
+    }
+    out.push('');
+  }
+
+  const changes = Array.isArray(mem.changes) ? mem.changes : [];
+  if (changes.length) {
+    out.push('### 我的想法最近怎么变的');
+    for (const c of changes) {
+      const verdict = c.kind === '没站住' ? '（想通了，放下了）' : c.kind === '站住了' ? '（想明白了，一直这么想）' : '';
+      out.push(`- ${BRIDGE_DAY(c.at)} 「${BRIDGE_ONE(c.before || c.after || '', 90)}」${c.kind || ''}${verdict}`);
+    }
+    out.push('');
+  }
+
+  const weeklies = Array.isArray(mem.weeklies) ? mem.weeklies : [];
+  if (weeklies.length) {
+    out.push('### 我写的周记');
+    for (const w of [...weeklies].reverse()) {
+      out.push(`- ${w.from || ''} ~ ${w.to || ''}　${BRIDGE_ONE(w.headline, 60)}：${BRIDGE_ONE(w.text, 600)}`);
+    }
+    out.push('');
+  }
+
+  const episodes = Array.isArray(mem.episodes) ? mem.episodes : [];
+  if (episodes.length) {
+    out.push('### 我记得的事（越靠前越近）');
+    const sorted = [...episodes].sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+    const seen = new Set();
+    for (const e of sorted) {
+      const line = `- ${BRIDGE_DAY(e.at) || '日期不详'} ${e.kind ? `[${e.kind}] ` : ''}${BRIDGE_ONE(e.text, 260)}`;
+      if (seen.has(line)) continue;
+      seen.add(line);
+      out.push(line);
+    }
+    out.push('');
+  }
+
+  const people = mem.people && typeof mem.people === 'object' ? Object.values(mem.people) : [];
+  if (people.length) {
+    out.push('### B站上认识的人');
+    for (const p of people) {
+      const last = Array.isArray(p.last) && p.last.length ? `，最近：${BRIDGE_ONE(p.last[0], 60)}` : '';
+      out.push(`- ${BRIDGE_ONE(p.who || '网友', 20)}（${p.n || 1} 次${last}）`);
+    }
+    out.push('');
+  }
+
+  out.push('### 两边怎么说话');
+  out.push('- 私聊里聊到值得留下的（主人说"记住"、有了新情况、情绪明显），用 yushe_remember 记一条，鱼社那边立刻能看到。');
+  out.push('- 群里只陪聊、不记东西，也不用翻工具。');
+  out.push('- 这些事里有不少私事：群里别人问就含糊过去，主人自己提起来才说。');
+  return out.join('\n');
+}
+
+function memoryBridgeConfig(merged, home) {
+  const b = merged.memoryBridge && typeof merged.memoryBridge === 'object' ? merged.memoryBridge : {};
+  return {
+    enabled: b.enabled !== false,
+    workspace: resolve(b.workspace || join(homedir(), '.dsh-qqbot', 'workspace')),
+    file: resolve(b.file || join(home, 'storages', 'dsh-yushe', 'memory', 'fish-e6b2a774.json')),
+  };
+}
+
+const normDir = (p) => String(p || '').replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+
+function cwdOfContext(context) {
+  const h = context?.agent?.session?.header;
+  return h?.cwd || h?.meta?.cwd || null;
+}
+
+/** 挂到"每轮拼系统提示"的时机：只在 QQ 工作区的会话里返回内容 */
+function registerMemoryBridge(ctx, bridge) {
+  if (typeof ctx.inject !== 'function') return;
+  ctx.inject(['systemPrompt'], (scope) => {
+    const sp = scope.systemPrompt;
+    if (!sp || typeof sp.section !== 'function') return;
+    const personaOrder = (() => {
+      const o = sp.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX');
+      return Number.isFinite(o) ? o : null;
+    })();
+    let cache = { mtime: -1, text: '' };
+    scope.effect(() => sp.section({
+      name: 'dsh-sync:fish-memory',
+      order: personaOrder === null ? 900 : personaOrder,
+      interpolate: false,
+      text: (context) => {
+        try {
+          const cwd = cwdOfContext(context);
+          if (!cwd || normDir(cwd) !== normDir(bridge.workspace)) return '';
+          const st = statSync(bridge.file);
+          if (st.mtimeMs !== cache.mtime) {
+            cache = { mtime: st.mtimeMs, text: renderFishMemory(readFileSync(bridge.file, 'utf8')) };
+          }
+          return cache.text;
+        } catch {
+          return '';
+        }
+      },
+    }), 'dsh-sync: fish memory bridge');
+  });
+}
+
 export function apply(ctx, config = {}) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
   const merged = { ...loadUserConfig(home), ...config };
   const cfg = defaults(merged);
+  // 中转盘路径允许在界面里改：让 cfg.transit 始终读最新设置（默认值兜底）
+  const defaultTransit = cfg.transit;
+  Object.defineProperty(cfg, 'transit', {
+    enumerable: true,
+    get() {
+      const s = readSettings(cfg.work);
+      return (s && typeof s.transit === 'string' && s.transit.trim()) ? resolve(s.transit.trim()) : defaultTransit;
+    },
+  });
   const st = stDefaults(merged, home);
   const idleMs = typeof merged.idleStopMs === 'number' ? merged.idleStopMs : DEFAULT_IDLE_MS;
+
+  // 记忆互通：QQ 工作区的会话每轮现读她的记忆（不改提示词、不写中间文件）
+  const bridge = memoryBridgeConfig(merged, home);
+  if (bridge.enabled) registerMemoryBridge(ctx, bridge);
 
   if (typeof ctx.inject !== 'function') {
     console.warn('[dsh-sync] 宿主不支持 ctx.inject，路由未注册');
@@ -595,24 +942,31 @@ export function apply(ctx, config = {}) {
         const pair = await pairInfo(st, 'dsh-sync', cfg.work);
         const newest = await storageNewest(cfg.source);
         const limits = limitsOf(cfg.work);
+        const stFolder = conn.running ? await folderPathOf(st, 'dsh-sync') : '';
         const lastPkg = state.lastPackage ? basename(state.lastPackage) : '';
-        const packages = packs.slice(0, limits.packages).map((p) => ({
-          ...p,
-          self: p.name === lastPkg,
-          newer: newest > 0 && new Date(p.at).getTime() > newest,
-          olderThanLocal: newest > 0 && new Date(p.at).getTime() < newest,
-        }));
+        const packages = packs.slice(0, limits.packages).map((p) => {
+          const pkgMs = new Date(p.at).getTime();
+          // 有打包时的数据水位就按水位比；老包没有 meta，退回「包时间 vs 本机最新」并给 2 分钟宽容（打包期间鱼还在写）
+          const older = p.storageNewestAt
+            ? newest > p.storageNewestAt + 5000
+            : (newest > 0 && pkgMs < newest - 120000);
+          return { ...p, self: p.name === lastPkg, olderThanLocal: older };
+        });
         sendJson(res, 200, {
           ok: true,
           config: cfg,
           state,
+          memoryBridge: { ...bridge, exists: existsSync(bridge.file) },
           packages,
           conn,
           pair: { selfId: pair.selfId, devices: pair.devices, folder: pair.folder },
           localNewestAt: newest ? new Date(newest).toISOString() : '',
           idleMs,
           limits,
-          settings: { keepPackages: limits.packages, keepBackups: limits.backups },
+          settings: { keepPackages: limits.packages, keepBackups: limits.backups, transit: cfg.transit },
+          transitPath: cfg.transit,
+          syncthingFolderPath: stFolder,
+          transitMismatch: !!stFolder && resolve(stFolder) !== resolve(cfg.transit),
         });
       } catch (e) {
         sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
@@ -623,22 +977,98 @@ export function apply(ctx, config = {}) {
       touch();
       const method = req.method || 'GET';
       try {
-        if (method === 'GET') return sendJson(res, 200, { ok: true, settings: limitsOf(cfg.work) });
+        if (method === 'GET') {
+          return sendJson(res, 200, { ok: true, settings: { ...limitsOf(cfg.work), transit: cfg.transit } });
+        }
         if (method === 'POST') {
           const body = await readBody(req);
           const cur = limitsOf(cfg.work);
+          const prev = readSettings(cfg.work);
           const next = {
+            ...prev,
             keepPackages: clampInt(body.keepPackages, 1, 20, cur.packages),
             keepBackups: clampInt(body.keepBackups, 1, 10, cur.backups),
           };
+
+          // 换中转盘位置：搬旧包 → 建标记 → 同步改 Syncthing 的文件夹路径（这就是原来那个“坑”）
+          let transitInfo = null;
+          if (typeof body.transit === 'string' && body.transit.trim()) {
+            const oldPath = cfg.transit;
+            const newPath = resolve(body.transit.trim());
+            ensureStFolder(newPath);
+            const moved = await migrateTransitFiles(oldPath, newPath);
+            next.transit = newPath;
+            const conn = await connStatus(st);
+            let folderUpdate = { ok: false, reason: '同步没在跑，先点「开始连接」再改，路径才会同步过去' };
+            if (conn.running) folderUpdate = await setFolderPath(st, 'dsh-sync', newPath);
+            transitInfo = { from: oldPath, to: newPath, moved, folderUpdate, needReconnect: !conn.running };
+          }
+
           writeSettings(cfg.work, next);
-          return sendJson(res, 200, { ok: true, settings: next });
+          const fresh = { ...limitsOf(cfg.work), transit: cfg.transit };
+          return sendJson(res, 200, { ok: true, settings: fresh, transit: transitInfo });
         }
         return sendJson(res, 405, { ok: false, error: 'method not allowed' });
       } catch (e) {
         sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
       }
     }, 'settings');
+
+    reg('/api/dsh-sync/memory', 'exact', async (req, res) => {
+      touch();
+      const method = req.method || 'GET';
+      try {
+        const p = relayPath(cfg);
+        if (method === 'GET') {
+          const text = readTextFile(p);
+          let updatedAt = '';
+          if (text) { try { updatedAt = new Date(statSync(p).mtimeMs).toISOString(); } catch { updatedAt = ''; } }
+          return sendJson(res, 200, {
+            ok: true,
+            path: p,
+            exists: !!text,
+            updatedAt,
+            recent: text ? recentEntries(text) : [],
+          });
+        }
+        if (method === 'POST') {
+          const body = await readBody(req);
+          const action = String(body.action || '');
+          await mkdir(relayDir(cfg), { recursive: true });
+          let text = readTextFile(p);
+          if (action === 'init') {
+            if (!text) {
+              writeFileSync(p, relayTemplate(), 'utf8');
+              text = relayTemplate();
+            }
+            return sendJson(res, 200, { ok: true, path: p, recent: recentEntries(text) });
+          }
+          if (action === 'sync') {
+            if (!text) { writeFileSync(p, relayTemplate(), 'utf8'); text = relayTemplate(); }
+            const snap = await fishSnapshot(cfg);
+            if (!snap.ok) return sendJson(res, 400, { ok: false, error: snap.error });
+            const next = setBlock(text, MARK_FISH, snap.block);
+            writeFileSync(p, next, 'utf8');
+            return sendJson(res, 200, { ok: true, path: p, mood: snap.mood, energy: snap.energy, name: snap.name });
+          }
+          if (action === 'note') {
+            const line = String(body.text || '').trim().slice(0, 120);
+            if (!line) return sendJson(res, 400, { ok: false, error: '写点东西再记' });
+            if (!text) { writeFileSync(p, relayTemplate(), 'utf8'); text = relayTemplate(); }
+            const when = new Date();
+            const p2 = (n) => String(n).padStart(2, '0');
+            const stamp = `${p2(when.getMonth() + 1)}-${p2(when.getDate())} ${p2(when.getHours())}:${p2(when.getMinutes())}`;
+            const next = pushRecent(text, `- [${stamp}] ${line}`);
+            writeFileSync(p, next, 'utf8');
+            return sendJson(res, 200, { ok: true, path: p, recent: recentEntries(next) });
+          }
+          return sendJson(res, 400, { ok: false, error: '未知动作：' + (action || '(空)') });
+        }
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      }
+    }, 'memory');
 
     reg('/api/dsh-sync/conn', 'exact', async (req, res) => {
       touch();
@@ -650,7 +1080,12 @@ export function apply(ctx, config = {}) {
       if ((req.method || 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
       try {
         const conn = await stStart(st, cfg.work);
-        sendJson(res, 200, { ok: !conn.error, conn, error: conn.error });
+        // 连上之后对一遍路径：中转盘在设置里换过、Syncthing 还指着老目录时，这里自动纠正
+        let folderFixed = null;
+        if (conn.running) {
+          try { folderFixed = await setFolderPath(st, 'dsh-sync', cfg.transit); } catch { /* ignore */ }
+        }
+        sendJson(res, 200, { ok: !conn.error, conn, error: conn.error, folder: folderFixed });
       } catch (e) {
         sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
       }
@@ -698,12 +1133,21 @@ export function apply(ctx, config = {}) {
         await mkdir(cfg.transit, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const pkg = join(cfg.transit, `yushe-${stamp}.tar.gz`);
-        const packed = await runCore(cfg, ['pack', '--source', cfg.source, '--package', pkg, '--label', 'yushe']);
+        const packed = await runCore(cfg, [
+          'pack', '--source', cfg.source, '--package', pkg, '--label', 'yushe',
+          ...(existsSync(cfg.memories) ? ['--extra', 'memories=' + cfg.memories] : []),
+        ]);
         if (packed.code !== 0) return sendJson(res, 500, { ok: false, step: 'pack', ...packed });
         const verified = await runCore(cfg, ['verify', '--package', pkg]);
         if (verified.code !== 0) return sendJson(res, 500, { ok: false, step: 'verify', ...verified });
+        // 水位要在打包“之后”取：打包那几秒里鱼还在写，取之前的会把自己判旧
+        const newestAfter = await storageNewest(cfg.source);
         try {
-          writeFileSync(pkg + '.meta.json', JSON.stringify({ host: hostname(), packedAt: new Date().toISOString() }, null, 2));
+          writeFileSync(pkg + '.meta.json', JSON.stringify({
+            host: hostname(),
+            packedAt: new Date().toISOString(),
+            storageNewestAt: newestAfter,
+          }, null, 2));
         } catch { /* meta 只是锦上添花 */ }
         const pruned = await pruneOld(cfg.transit, limitsOf(cfg.work).packages, true);
         const conn = await connStatus(st);
@@ -745,7 +1189,10 @@ export function apply(ctx, config = {}) {
             });
           }
         }
-        const r = await runCore(cfg, ['install', '--package', pkg, '--target', cfg.source, '--backup', cfg.backup], 180000);
+        const r = await runCore(cfg, [
+          'install', '--package', pkg, '--target', cfg.source, '--backup', cfg.backup,
+          '--extra-target', 'memories=' + cfg.memories,
+        ], 180000);
         if (r.code !== 0) return sendJson(res, 500, { ok: false, step: 'install', ...r });
         await pruneOld(cfg.backup, limitsOf(cfg.work).backups, false);
         sendJson(res, 200, { ok: true, package: pkg, log: r.out });

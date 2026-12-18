@@ -171,11 +171,16 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, []);
 
-      // 选中的恢复包不在了（被清理 / 刷新后列表变了）→ 回落到最新的那个
+      // 选中的恢复包不在了（被清理 / 刷新后列表变了）→ 回落到最新的那个；
+      // 另外只要有「新的最新包」出现（比如刚点完导出）→ 自动改选最新，免得手滑恢复成上一个
+      const newestRef = React.useRef(null);
       React.useEffect(() => {
         const names = ((st && st.packages) || []).map((p) => p.name);
-        if (!names.length) { if (restorePick) setRestorePick(''); return; }
-        if (!names.includes(restorePick)) setRestorePick(names[0]);
+        if (!names.length) { if (restorePick) setRestorePick(''); newestRef.current = null; return; }
+        const newest = names[0];
+        const newestChanged = newestRef.current !== null && newestRef.current !== newest;
+        newestRef.current = newest;
+        if (!names.includes(restorePick) || newestChanged) setRestorePick(newest);
       }, [st]);
 
       const post = (name, body) => fetch('/api/dsh-sync/' + name, {

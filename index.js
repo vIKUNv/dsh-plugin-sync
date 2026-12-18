@@ -255,6 +255,12 @@ function extrasOf(work) {
   return out;
 }
 
+/** 「自动选择最新包」：默认开启；设置里明确设成 false 才关 */
+function autoPickOf(work) {
+  const s = readSettings(work);
+  return s.autoPickLatest !== false;
+}
+
 /** 中转盘现在用哪个路径：设置里改过就用设置，否则用默认 */
 function transitOf(cfg) {
   const s = readSettings(cfg.work);
@@ -1140,7 +1146,7 @@ export function apply(ctx, config = {}) {
           localNewestAt: newest ? new Date(newest).toISOString() : '',
           idleMs,
           limits,
-          settings: { keepPackages: limits.packages, keepBackups: limits.backups, transit: cfg.transit, extras: extrasOf(cfg.work) },
+          settings: { keepPackages: limits.packages, keepBackups: limits.backups, transit: cfg.transit, extras: extrasOf(cfg.work), autoPickLatest: autoPickOf(cfg.work) },
           transitPath: cfg.transit,
           syncthingFolderPath: stFolder,
           transitMismatch: !!stFolder && resolve(stFolder) !== resolve(cfg.transit),
@@ -1155,7 +1161,7 @@ export function apply(ctx, config = {}) {
       const method = req.method || 'GET';
       try {
         if (method === 'GET') {
-          return sendJson(res, 200, { ok: true, settings: { ...limitsOf(cfg.work), transit: cfg.transit, extras: extrasOf(cfg.work) } });
+          return sendJson(res, 200, { ok: true, settings: { ...limitsOf(cfg.work), transit: cfg.transit, extras: extrasOf(cfg.work), autoPickLatest: autoPickOf(cfg.work) } });
         }
         if (method === 'POST') {
           const body = await readBody(req);
@@ -1165,6 +1171,7 @@ export function apply(ctx, config = {}) {
             ...prev,
             keepPackages: clampInt(body.keepPackages, 1, 20, cur.packages),
             keepBackups: clampInt(body.keepBackups, 1, 10, cur.backups),
+            ...(typeof body.autoPickLatest === 'boolean' ? { autoPickLatest: body.autoPickLatest } : {}),
           };
           // 附加目录：只在明确给了数组时才改（老客户端不传就不动它）
           if (Array.isArray(body.extras)) {

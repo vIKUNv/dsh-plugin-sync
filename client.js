@@ -132,6 +132,9 @@ window.__ModuleLoader__.load({
       const [mem, setMem] = React.useState(null);
       const [noteDraft, setNoteDraft] = React.useState('');
       const [transitDraft, setTransitDraft] = React.useState('');
+      const [restorePick, setRestorePick] = React.useState('');
+      const [extraPath, setExtraPath] = React.useState('');
+      const [extraLabel, setExtraLabel] = React.useState('');
 
       const loadMem = React.useCallback(() => {
         fetch('/api/dsh-sync/memory', { headers: { accept: 'application/json' } })
@@ -151,6 +154,30 @@ window.__ModuleLoader__.load({
         load();
       }, [load]);
 
+      // 自动刷新：只在「双端接力」这一页开着的时候跑，每 1 秒一次；
+      // 离开这一页（组件卸载）或窗口切到后台就停。刷新只读状态，不重复拉记忆。
+      const inflight = React.useRef(false);
+      React.useEffect(() => {
+        const tick = () => {
+          if (document.hidden || inflight.current) return;
+          inflight.current = true;
+          fetch('/api/dsh-sync/status', { headers: { accept: 'application/json' } })
+            .then((r) => r.json())
+            .then((d) => { setSt(d); setLoadedAt(new Date()); })
+            .catch(() => {})
+            .finally(() => { inflight.current = false; });
+        };
+        const timer = setInterval(tick, 1000);
+        return () => clearInterval(timer);
+      }, []);
+
+      // 选中的恢复包不在了（被清理 / 刷新后列表变了）→ 回落到最新的那个
+      React.useEffect(() => {
+        const names = ((st && st.packages) || []).map((p) => p.name);
+        if (!names.length) { if (restorePick) setRestorePick(''); return; }
+        if (!names.includes(restorePick)) setRestorePick(names[0]);
+      }, [st]);
+
       const post = (name, body) => fetch('/api/dsh-sync/' + name, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -165,6 +192,7 @@ window.__ModuleLoader__.load({
       const idleMin = st && st.idleMs ? Math.round(st.idleMs / 60000) : 0;
       const actionText = ACTION_TEXT[state.lastAction] || String(state.lastAction || 'idle');
       const known = pair.devices || [];
+      const extrasList = (st && st.settings && st.settings.extras) || [];
 
       const doConnect = (on) => {
         setBusy(on ? 'connect' : 'disconnect');
@@ -202,6 +230,7 @@ window.__ModuleLoader__.load({
             else {
               let t = '已导出并校验通过';
               if (j.pruned) t += `，顺手清掉了 ${j.pruned} 个旧包`;
+              if (j.skippedExtras && j.skippedExtras.length) t += `；跳过不存在的附加目录：${j.skippedExtras.join('、')}`;
               if (j.peerOnline === false) t += '（另一台现在不在线，等它开了才能收到）';
               setMsg(t);
             }
@@ -210,22 +239,30 @@ window.__ModuleLoader__.load({
           .finally(() => { setBusy(''); load(); });
       };
 
-      const doImport = (force) => {
-        if (!force && !window.confirm(
-          '「从中转盘恢复」会用包里的数据覆盖这台机器现在的鱼社存档。\n' +
-          '旧数据会先自动备份，不满意可以回滚。\n\n' +
-          '建议先把鱼设成「歇着」，再点恢复。继续吗？')) return;
+      const doImport = (pick, force) => {
+        const target = pick || restorePick || ((packs[0] && packs[0].name) || '');
+        if (!target) { setMsg('中转盘里还没有包'); return; }
+        const p = packs.find((x) => x.name === target) || { name: target };
+        if (!force) {
+          const ok = window.confirm(
+            '将用这个包恢复本机的鱼社存档 + 记忆：\n  ' + p.name + '\n  ' +
+            '打包时间：' + (p.at ? fmtTime(p.at) : '未知') +
+            (p.host ? '；来自 ' + p.host : '') +
+            (p.olderThanLocal ? '；⚠ 比本机旧' : '') + '\n\n' +
+            '本机现在的存档会先自动备份（不满意能倒回去）；建议先把鱼设成「歇着」再恢复。\n继续吗？');
+          if (!ok) return;
+        }
         setBusy('import');
         setMsg('');
-        post('import', force ? { force: true } : {})
+        post('import', force ? { package: target, force: true } : { package: target })
           .then((j) => {
             if (j.needForce) {
               setBusy('');
-              if (window.confirm('这个包比你本机现在的数据还旧，恢复会盖掉较新的进度。\n真的要用这个包吗？')) doImport(true);
+              if (window.confirm('这个包比你本机现在的数据还旧，恢复会盖掉较新的进度。\n真的要用这个包吗？')) doImport(target, true);
               return;
             }
             if (!j.ok) setMsg('失败：' + (j.error || j.step || '未知错误'));
-            else setMsg('已恢复，原数据已备份');
+            else setMsg('已恢复：' + (j.package ? String(j.package).split(/[\\/]/).pop() : p.name) + '（原数据已备份）');
           })
           .catch((e) => setMsg('失败：' + e.message))
           .finally(() => { setBusy(''); load(); });
@@ -252,6 +289,19 @@ window.__ModuleLoader__.load({
             if (t.folderUpdate && t.folderUpdate.ok === false) m += `；Syncthing 还没改（${t.folderUpdate.reason}）`;
             setMsg(m);
             setTransitDraft('');
+          })
+          .catch((e) => setMsg('失败：' + e.message))
+          .finally(() => { setBusy(''); load(); });
+      };
+
+      const saveExtras = (list) => {
+        setBusy('extras');
+        post('settings', { keepPackages: limits.packages, keepBackups: limits.backups, extras: list })
+          .then((j) => {
+            if (!j.ok) { setMsg('失败：' + (j.error || '未知错误')); return; }
+            setMsg('附加目录已保存');
+            setExtraPath('');
+            setExtraLabel('');
           })
           .catch((e) => setMsg('失败：' + e.message))
           .finally(() => { setBusy(''); load(); });
@@ -314,7 +364,7 @@ window.__ModuleLoader__.load({
               h('b', null, '状态：'), actionText,
               h('span', { style: { marginLeft: 12, color: connColor } }, '· 同步' + connText)),
             h('div', { style: { ...dim, marginTop: 2 } },
-              '最后刷新 ', loadedAt ? fmtClock(loadedAt) : '…', '（不会自动刷；看到的都是「点刷新那一刻」的状态，点右边「刷新全部」才更新）',
+              '最后刷新 ', loadedAt ? fmtClock(loadedAt) : '…', '（开着这一页时每 1 秒自动刷新，离开就停；也可以点右边「刷新全部」）',
               idleMin ? `；闲置 ${idleMin} 分钟会自动断同步` : '')),
           h('button', {
             style: btn,
@@ -474,8 +524,12 @@ window.__ModuleLoader__.load({
                 '只读操作。包里装的是「鱼社存档 + 记忆」，一次搬全；',
                 `本地只留最近 ${limits.packages} 个包。`)),
             h('div', { style: { flex: '1 1 300px' } },
-              h('button', { style: { ...btn, ...warn }, disabled: !!busy, onClick: () => doImport(false) },
-                busy === 'import' ? '恢复中…' : '从中转盘恢复'),
+              h('button', { style: { ...btn, ...warn }, disabled: !!busy || !packs.length, onClick: () => doImport(restorePick, false) },
+                busy === 'import' ? '恢复中…' : '从所选包恢复'),
+              h('div', { style: hint },
+                packs.length
+                  ? h('span', null, '选的是：', h('b', null, restorePick || packs[0].name), '（在下面的包列表里点圆点换）')
+                  : '中转盘里还没有包，先点「导出到中转盘」。'),
               h('div', { style: hint },
                 h('span', { style: warn }, '会覆盖本机的鱼社存档和记忆'),
                 '，开始前自动备份到 ',
@@ -519,34 +573,102 @@ window.__ModuleLoader__.load({
         },
           packs.length === 0
             ? h('div', { style: { ...dim, marginTop: 6 } }, '还没有包。点上面的「导出到中转盘」就会有一个。')
-            : packs.map((p, i) => h('div', {
-              key: p.name,
-              style: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border, rgba(0,0,0,.08))', flexWrap: 'wrap' },
-            },
-              h('div', { style: { minWidth: 0 } },
-                h('div', { style: { wordBreak: 'break-all' } },
-                  p.name,
-                  i === 0 ? h('span', { style: { marginLeft: 8, color: '#2d7d46', fontSize: 12 } }, '← 最新') : null,
-                  p.self ? h('span', { style: { marginLeft: 8, fontSize: 12, color: '#2d7d46' } }, '本机导出') : null,
-                  p.host ? h('span', { style: { marginLeft: 8, fontSize: 12, ...dim } }, '来自 ' + p.host) : null,
-                  p.olderThanLocal ? h('span', { style: { marginLeft: 8, fontSize: 12, ...warn } }, '比本机旧') : null),
-                h('div', { style: dim }, '打包时间：' + fmtTime(p.at))),
-              h('div', { style: { ...dim, whiteSpace: 'nowrap' } }, fmtBytes(p.size))))),
+            : packs.map((p, i) => {
+              const picked = restorePick === p.name;
+              return h('div', {
+                key: p.name,
+                onClick: () => { if (!busy) setRestorePick(p.name); },
+                style: {
+                  display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 6px',
+                  borderTop: '1px solid var(--dsw-alias-border, rgba(0,0,0,.08))', flexWrap: 'wrap',
+                  cursor: busy ? 'default' : 'pointer', borderRadius: 8,
+                  background: picked ? 'var(--dsw-alias-surface-strong, rgba(0,0,0,.06))' : 'transparent',
+                },
+              },
+                h('div', { style: { minWidth: 0, display: 'flex', gap: 8, alignItems: 'flex-start' } },
+                  h('input', {
+                    type: 'radio', name: 'dsh-sync-restore-pick', checked: picked, disabled: !!busy,
+                    onChange: () => setRestorePick(p.name),
+                    style: { marginTop: 4 },
+                  }),
+                  h('div', { style: { minWidth: 0 } },
+                    h('div', { style: { wordBreak: 'break-all' } },
+                      p.name,
+                      i === 0 ? h('span', { style: { marginLeft: 8, color: '#2d7d46', fontSize: 12 } }, '← 最新') : null,
+                      p.self ? h('span', { style: { marginLeft: 8, fontSize: 12, color: '#2d7d46' } }, '本机导出') : null,
+                      p.host ? h('span', { style: { marginLeft: 8, fontSize: 12, ...dim } }, '来自 ' + p.host) : null,
+                      p.olderThanLocal ? h('span', { style: { marginLeft: 8, fontSize: 12, ...warn } }, '比本机旧') : null,
+                      picked ? h('span', { style: { marginLeft: 8, fontSize: 12, color: '#2d7d46' } }, '✓ 已选') : null),
+                    h('div', { style: dim }, '打包时间：' + fmtTime(p.at)))),
+                h('div', { style: { ...dim, whiteSpace: 'nowrap' } }, fmtBytes(p.size)));
+            })),
 
         h('div', { style: { ...hint, marginTop: 10 } },
           '这边有、另一台没有？先等十几秒再点「刷新全部」；还不出现就是另一台的同步没开，让它点一下「开始连接」。'),
 
+        // ── 附加目录（自建表情库等）
+        h(Section, {
+          title: '附加目录（跟着包一起搬）',
+          info: h('span', null,
+            '给「包里除了鱼社存档 + 记忆之外，还想带上的文件夹」用——比如你自己建的表情库（手机上的 fish-gallery 之类）。',
+            h('br'),
+            h('b', null, '标签：'), '两台设备要写成一样的（字母、数字、下划线、连字符）。',
+            h('br'),
+            h('b', null, '打包：'), '这个目录存在就带进包；不存在就跳过并在结果里说一声。',
+            h('br'),
+            h('b', null, '恢复：'), '把包里的这个目录整个换到本机的路径（换之前先备份）。',
+            h('br'),
+            '官方表情包插件（dsh-nekowhale-stickers）那 286 张是它自己联网下的，不用加在这儿。'),
+        },
+          extrasList.length
+            ? extrasList.map((ex) => h('div', {
+              key: ex.label,
+              style: { display: 'flex', justifyContent: 'space-between', gap: 10, padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border, rgba(0,0,0,.08))', flexWrap: 'wrap' },
+            },
+              h('div', { style: { minWidth: 0 } },
+                h('b', null, ex.label),
+                h('div', { style: { ...dim, wordBreak: 'break-all' } }, ex.path)),
+              h('button', { style: btnSm, disabled: !!busy, onClick: () => saveExtras(extrasList.filter((x) => x.label !== ex.label)) }, '移除')))
+            : h('div', { style: { ...dim, marginTop: 6 } }, '还没有附加目录。'),
+          h('div', { style: { marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('input', {
+              style: { width: 170, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))', background: 'transparent', color: 'inherit', fontSize: 13 },
+              placeholder: '标签，如 fish-gallery',
+              value: extraLabel,
+              onChange: (e) => setExtraLabel(e.target.value),
+            }),
+            h('input', {
+              style: { flex: '1 1 280px', minWidth: 0, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--dsw-alias-border, rgba(0,0,0,.16))', background: 'transparent', color: 'inherit', fontSize: 13 },
+              placeholder: '这个目录在本机的完整路径，例如 /root/.dsh/fish-gallery',
+              value: extraPath,
+              onChange: (e) => setExtraPath(e.target.value),
+            }),
+            h('button', {
+              style: btn,
+              disabled: !!busy || !extraPath.trim(),
+              onClick: () => {
+                const raw = extraLabel.trim() || (extraPath.trim().split(/[\\/]/).filter(Boolean).pop() || '');
+                const label = String(raw).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+                if (!label) { setMsg('失败：标签只能用字母、数字、下划线、连字符'); return; }
+                if (label === 'memories' || label === 'yushe') { setMsg('失败：标签不能叫 memories 或 yushe'); return; }
+                if (extrasList.some((x) => x.label === label)) { setMsg('失败：已经有同名的标签了'); return; }
+                saveExtras([...extrasList, { label, path: extraPath.trim() }]);
+              },
+            }, '添加')),
+        ),
+
         // ── 记忆接力
         h(Section, {
-          title: '记忆接力（她在 QQ 那边也接得上）',
+          title: '记忆接力笔记（最近动态）',
           info: h('span', null,
-            '这份笔记放在中转盘里，两台设备自动同步。',
+            '中转盘里的一份共享便签，给人看的：一眼知道最近聊了啥、她现在怎么样。',
+            '它', h('b', null, '不是记忆本体'), '——QQ 那边记得同一份事，靠的是记忆桥（自动注入），不靠这份笔记。',
             h('br'),
-            h('b', null, '① 一键准备好：'), '建好文件夹和笔记模板（已经有的不会覆盖）。',
+            h('b', null, '「最近聊的」：'), '最多 10 条；本工作区的助手每聊完一轮有实质内容就自动追加一行，也可以手写。',
             h('br'),
-            h('b', null, '② 现在刷新状态：'), '把她的心情、最近发生的事、最近一篇日记写进笔记（平时每小时自动刷一次）。',
+            h('b', null, '「她的近况」：'), '心情、最近发生的事、最近一篇日记；点「现在刷新状态」才更新，不自动。',
             h('br'),
-            h('b', null, '③ 记一条：'), '手动补一句「刚才聊了啥」，让另一边接得上。'),
+            h('b', null, '「一键准备好」：'), '建好文件夹和笔记模板（已经有的不会覆盖）。'),
         },
           h('div', { style: dim },
             '笔记：',
@@ -587,11 +709,11 @@ window.__ModuleLoader__.load({
         // ── 它管什么
         h(Section, { title: '它管什么' },
           h('div', { style: hint },
-            '只打包鱼社存档（', h('span', { style: code }, '~/.dsh/storages/dsh-yushe'), '）：鱼池、当前这条鱼、鱼社里的记忆、日记草稿、足迹、零花钱、上网习惯、B站互动缓存。'),
+            h('b', null, '包里带：'), '鱼社存档（', h('span', { style: code }, '~/.dsh/storages/dsh-yushe'), '：鱼池、当前这条鱼、她的记忆、日记草稿、足迹、零花钱、上网习惯、B站互动缓存）、长期记忆（', h('span', { style: code }, '~/.dsh/memories'), '），以及你在「附加目录」里加的自定义文件夹（比如自建表情库）。'),
           h('div', { style: hint },
-            h('b', null, '不管：'), 'DSH 长期记忆（', h('span', { style: code }, '~/.dsh/memories'), '）、插件本体、大飞鱼/QQ 网关的配置、聊天记录、B站登录凭证——这些不跟着包走，两台各自装、各自配。'),
+            h('b', null, '不管：'), '插件本体（两台各自装；官方表情包插件那 286 张也是它自己联网下）、QQ 机器人的配置与密钥、聊天记录原文、B站登录凭证——这些不跟着包走。'),
           h('div', { style: hint },
-            h('b', null, '和邻居的分工：'), '鱼社（dsh-plugin-yushe）负责养鱼，本插件负责把鱼搬走；插件本体从 GitHub 安装，不用存档搬。')),
+            h('b', null, '和邻居的分工：'), '鱼社（dsh-plugin-yushe）负责养鱼，本插件负责把鱼搬走、让鱼社与 QQ 记得同一份事；插件本体从 GitHub 安装，不用存档搬。')),
 
         // ── 四步
         h(Section, { title: '怎么用（四步）' },

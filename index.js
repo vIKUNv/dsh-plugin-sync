@@ -234,6 +234,27 @@ function limitsOf(work) {
   };
 }
 
+/**
+ * 「附加目录」：跟着包一起搬的自定义文件夹（比如自己建的表情库）。
+ * 每项 { label, path }；label 只允许字母数字下划线连字符，且不能和 yushe/memories 重名。
+ */
+function extrasOf(work) {
+  const s = readSettings(work);
+  const arr = Array.isArray(s.extras) ? s.extras : [];
+  const seen = new Set(['yushe', 'memories']);
+  const out = [];
+  for (const e of arr) {
+    if (!e || typeof e.label !== 'string' || typeof e.path !== 'string') continue;
+    const label = e.label.trim();
+    const p = e.path.trim();
+    if (!label || !p) continue;
+    if (!/^[a-zA-Z0-9_-]+$/.test(label) || seen.has(label)) continue;
+    seen.add(label);
+    out.push({ label, path: resolve(p) });
+  }
+  return out;
+}
+
 /** 中转盘现在用哪个路径：设置里改过就用设置，否则用默认 */
 function transitOf(cfg) {
   const s = readSettings(cfg.work);
@@ -676,7 +697,11 @@ async function fishSnapshot(cfg) {
   const mood = Number(life.mood ?? 0);
   const energy = Number(life.energy ?? 0);
   const events = Array.isArray(life.events) ? life.events.slice(-6) : [];
-  const kept = Array.isArray(mem.items) ? mem.items.slice(-4) : (Array.isArray(mem.memories) ? mem.memories.slice(-4) : []);
+  // 她的记忆条目在 episodes 里（旧版本可能叫 items / memories，兜底保留）
+  const keptSrc = Array.isArray(mem.episodes) ? mem.episodes
+    : Array.isArray(mem.items) ? mem.items
+      : (Array.isArray(mem.memories) ? mem.memories : []);
+  const kept = keptSrc.slice(-4);
   const diary = Array.isArray(life.diary) ? life.diary.slice(-1) : [];
   const interests = life.growth && life.growth.interests ? Object.keys(life.growth.interests).slice(0, 3) : [];
 
@@ -889,6 +914,154 @@ function registerMemoryBridge(ctx, bridge) {
   });
 }
 
+/* ------------------------------------------------------------------ *
+ * 看图桥（0.2.6）：QQ 那边发来的图，先替她看清楚，再把描述塞进她这一轮。
+ *
+ * 为什么要这个：qqbot 把图片下载到本地后，只给 agent 一行“Image: 路径”，
+ * 她得自己想起来调视觉工具；想不起来就会凭字面猜（把账单当饭）。这里不等她，
+ * 图片一进来先描述一遍，描述直接进她上下文——她开口前就知道图里是什么。
+ * 不改别人的插件、不写中间文件；服务缺失时静默跳过。
+ * ------------------------------------------------------------------ */
+
+const IMAGE_LINE_RE = /(?:^|\n)\s*(?:-\s*)?Image:\s*(.+?)\s*(?=\n|$)/g;
+
+function imageBridgeConfig(merged, home) {
+  const b = merged.imageBridge && typeof merged.imageBridge === 'object' ? merged.imageBridge : {};
+  return {
+    enabled: b.enabled !== false,
+    workspace: resolve(b.workspace || join(homedir(), '.dsh-qqbot', 'workspace')),
+    provider: typeof b.provider === 'string' && b.provider ? b.provider : 'deepseek-account',
+    model: typeof b.model === 'string' && b.model ? b.model : 'deepseek-flash',
+    maxImages: Number.isFinite(b.maxImages) ? b.maxImages : 2,
+    maxBytes: Number.isFinite(b.maxBytes) ? b.maxBytes : 10 * 1024 * 1024,
+    maxChars: Number.isFinite(b.maxChars) ? b.maxChars : 300,
+    prompt: typeof b.prompt === 'string' && b.prompt
+      ? b.prompt
+      : '用中文说清这张图是什么：主体、文字（账单/聊天/截图就照实读出来）、关键数字。只描述，不评价，不超过 120 字。',
+  };
+}
+
+/** 从 agent 看到的正文里抠出图片本地路径 */
+function extractImagePaths(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(IMAGE_LINE_RE)) {
+    const p = String(m[1] || '').trim().replace(/^["']|["']$/g, '');
+    if (!p) continue;
+    if (!/\.(png|jpe?g|gif|webp)$/i.test(p)) continue;
+    if (!existsSync(p)) continue;
+    out.push(p);
+  }
+  return [...new Set(out)];
+}
+
+function sniffMediaType(bytes) {
+  if (!bytes || bytes.length < 12) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  return null;
+}
+
+const IMAGE_BRIDGE_KIND = 'image-bridge';
+
+/** 调视觉模型描述一张图；失败返回 ''，绝不抛 */
+async function describeOne(services, cfg, file) {
+  try {
+    const bytes = readFileSync(file);
+    if (bytes.length > cfg.maxBytes) return '';
+    const mediaType = sniffMediaType(bytes);
+    if (!mediaType) return '';
+    const { BlockAssembler, createUserMessage } = services.llmApi;
+    const ref = await services.attachments.saveImage({ data: new Uint8Array(bytes), mediaType, name: basename(file) });
+    const message = createUserMessage({
+      content: [
+        { type: 'image', attachment: ref },
+        { type: 'text', text: cfg.prompt },
+      ],
+      source: { kind: 'user' },
+    });
+    const assembler = new BlockAssembler();
+    for await (const chunk of services.llm.stream({
+      provider: cfg.provider,
+      model: cfg.model,
+      messages: [message],
+      maxTokens: 512,
+    })) {
+      assembler.push(chunk);
+    }
+    const text = assembler.blocks()
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text.length > cfg.maxChars ? `${text.slice(0, cfg.maxChars)}…` : text;
+  } catch {
+    return '';
+  }
+}
+
+/** 挂到“消息进来”那一刻：QQ 工作区的消息带图就先描述，再注入她这一轮 */
+function registerImageBridge(ctx, cfg) {
+  if (typeof ctx.on !== 'function') return;
+  let llmApi = null;
+
+  const handle = async (payload) => {
+    try {
+      if (!cfg.enabled) return;
+      const agent = payload?.agent;
+      const msg = payload?.message;
+      if (!agent || !msg) return;
+      const cwd = agent?.session?.header?.cwd || agent?.session?.header?.meta?.cwd || '';
+      if (normDir(cwd) !== normDir(cfg.workspace)) return;
+
+      const walk = (msg?.content);
+      const text = typeof walk === 'string'
+        ? walk
+        : Array.isArray(walk) ? walk.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '';
+      const files = extractImagePaths(text).slice(0, cfg.maxImages);
+      if (!files.length) return;
+
+      const llm = ctx.get('llm');
+      const attachments = ctx.get('attachments');
+      if (!llm?.stream || !attachments?.saveImage) return;
+      if (!llmApi) {
+        try {
+          llmApi = await import('@deepseek-ai/dsh-llm');
+        } catch {
+          return;
+        }
+      }
+      const services = { llm, attachments, llmApi };
+
+      const described = [];
+      for (const f of files) {
+        const d = await describeOne(services, cfg, f);
+        if (d) described.push(d);
+      }
+      if (!described.length) return;
+
+      const note = `（刚发来的图，本鱼已经看清了：${described.join('；')}）`;
+      const message = {
+        role: 'user',
+        id: crypto.randomUUID(),
+        content: [{ type: 'text', text: note }],
+        source: { kind: IMAGE_BRIDGE_KIND, form: 'notice', summary: '看图：' + described.join('；').slice(0, 100) },
+      };
+      try {
+        if (typeof agent.inject === 'function') agent.inject(message);
+        else if (typeof agent.steer === 'function') agent.steer(message);
+      } catch { /* 注入失败不影响她回复 */ }
+    } catch { /* 全程静默 */ }
+  };
+
+  try {
+    ctx.on('agent/inbox/claimed', (payload) => { void handle(payload); });
+  } catch { /* 宿主不支持就算了 */ }
+}
+
 export function apply(ctx, config = {}) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
   const merged = { ...loadUserConfig(home), ...config };
@@ -908,6 +1081,10 @@ export function apply(ctx, config = {}) {
   // 记忆互通：QQ 工作区的会话每轮现读她的记忆（不改提示词、不写中间文件）
   const bridge = memoryBridgeConfig(merged, home);
   if (bridge.enabled) registerMemoryBridge(ctx, bridge);
+
+  // 看图桥：QQ 工作区的消息带图先描述，再塞进她这一轮
+  const imageBridge = imageBridgeConfig(merged, home);
+  if (imageBridge.enabled) registerImageBridge(ctx, imageBridge);
 
   if (typeof ctx.inject !== 'function') {
     console.warn('[dsh-sync] 宿主不支持 ctx.inject，路由未注册');
@@ -963,7 +1140,7 @@ export function apply(ctx, config = {}) {
           localNewestAt: newest ? new Date(newest).toISOString() : '',
           idleMs,
           limits,
-          settings: { keepPackages: limits.packages, keepBackups: limits.backups, transit: cfg.transit },
+          settings: { keepPackages: limits.packages, keepBackups: limits.backups, transit: cfg.transit, extras: extrasOf(cfg.work) },
           transitPath: cfg.transit,
           syncthingFolderPath: stFolder,
           transitMismatch: !!stFolder && resolve(stFolder) !== resolve(cfg.transit),
@@ -978,7 +1155,7 @@ export function apply(ctx, config = {}) {
       const method = req.method || 'GET';
       try {
         if (method === 'GET') {
-          return sendJson(res, 200, { ok: true, settings: { ...limitsOf(cfg.work), transit: cfg.transit } });
+          return sendJson(res, 200, { ok: true, settings: { ...limitsOf(cfg.work), transit: cfg.transit, extras: extrasOf(cfg.work) } });
         }
         if (method === 'POST') {
           const body = await readBody(req);
@@ -989,6 +1166,22 @@ export function apply(ctx, config = {}) {
             keepPackages: clampInt(body.keepPackages, 1, 20, cur.packages),
             keepBackups: clampInt(body.keepBackups, 1, 10, cur.backups),
           };
+          // 附加目录：只在明确给了数组时才改（老客户端不传就不动它）
+          if (Array.isArray(body.extras)) {
+            const seen = new Set(['yushe', 'memories']);
+            const clean = [];
+            for (const e of body.extras) {
+              if (!e || typeof e.label !== 'string' || typeof e.path !== 'string') continue;
+              const label = e.label.trim();
+              const p = e.path.trim();
+              if (!label || !p) continue;
+              if (!/^[a-zA-Z0-9_-]+$/.test(label) || seen.has(label)) continue;
+              seen.add(label);
+              clean.push({ label, path: resolve(p) });
+              if (clean.length >= 8) break;
+            }
+            next.extras = clean;
+          }
 
           // 换中转盘位置：搬旧包 → 建标记 → 同步改 Syncthing 的文件夹路径（这就是原来那个“坑”）
           let transitInfo = null;
@@ -1005,7 +1198,7 @@ export function apply(ctx, config = {}) {
           }
 
           writeSettings(cfg.work, next);
-          const fresh = { ...limitsOf(cfg.work), transit: cfg.transit };
+          const fresh = { ...limitsOf(cfg.work), transit: cfg.transit, extras: extrasOf(cfg.work) };
           return sendJson(res, 200, { ok: true, settings: fresh, transit: transitInfo });
         }
         return sendJson(res, 405, { ok: false, error: 'method not allowed' });
@@ -1133,9 +1326,17 @@ export function apply(ctx, config = {}) {
         await mkdir(cfg.transit, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const pkg = join(cfg.transit, `yushe-${stamp}.tar.gz`);
+        // 附加目录（例如自建表情库）：目录存在就一起打进包；不存在就跳过并告诉前端
+        const extraArgs = [];
+        const skippedExtras = [];
+        for (const ex of extrasOf(cfg.work)) {
+          if (existsSync(ex.path)) { extraArgs.push('--extra', `${ex.label}=${ex.path}`); }
+          else skippedExtras.push(ex.label);
+        }
         const packed = await runCore(cfg, [
           'pack', '--source', cfg.source, '--package', pkg, '--label', 'yushe',
           ...(existsSync(cfg.memories) ? ['--extra', 'memories=' + cfg.memories] : []),
+          ...extraArgs,
         ]);
         if (packed.code !== 0) return sendJson(res, 500, { ok: false, step: 'pack', ...packed });
         const verified = await runCore(cfg, ['verify', '--package', pkg]);
@@ -1155,6 +1356,7 @@ export function apply(ctx, config = {}) {
           ok: true,
           package: pkg,
           pruned,
+          skippedExtras,
           peerOnline: conn.peerConnected,
           log: [packed.out, verified.out].filter(Boolean),
         });
@@ -1168,14 +1370,25 @@ export function apply(ctx, config = {}) {
       if ((req.method || 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
       try {
         const body = await readBody(req);
-        let pkg = typeof body.package === 'string' ? resolve(body.package) : '';
-        if (!pkg) {
+        const wanted = typeof body.package === 'string' ? body.package.trim() : '';
+        const transit = resolve(cfg.transit);
+        let pkg = '';
+        if (wanted) {
+          pkg = resolve(wanted);
+          if (!pkg.startsWith(transit + sep)) return sendJson(res, 400, { ok: false, error: '包必须在中转盘目录里' });
+          if (!/\.tar\.gz$/i.test(pkg)) return sendJson(res, 400, { ok: false, error: '不是 .tar.gz 包' });
+          try {
+            const info = await stat(pkg);
+            if (!info.isFile()) throw new Error('not a file');
+          } catch {
+            return sendJson(res, 400, { ok: false, error: '这个包不在了：' + basename(pkg) + '（可能被清理了，刷新列表再选）' });
+          }
+        } else {
+          // 兼容旧版客户端：没指定包就取最新的
           const packs = await listPackages(cfg);
           if (!packs.length) return sendJson(res, 400, { ok: false, error: '中转盘里没有包' });
           pkg = join(cfg.transit, packs[0].name);
         }
-        const transit = resolve(cfg.transit);
-        if (!pkg.startsWith(transit + sep)) return sendJson(res, 400, { ok: false, error: '包必须在中转盘目录里' });
         if (!body.force) {
           const newest = await storageNewest(cfg.source);
           let pkgTime = 0;
@@ -1189,11 +1402,21 @@ export function apply(ctx, config = {}) {
             });
           }
         }
+        const extraTargetArgs = [];
+        for (const ex of extrasOf(cfg.work)) extraTargetArgs.push('--extra-target', `${ex.label}=${ex.path}`);
         const r = await runCore(cfg, [
           'install', '--package', pkg, '--target', cfg.source, '--backup', cfg.backup,
           '--extra-target', 'memories=' + cfg.memories,
+          ...extraTargetArgs,
         ], 180000);
-        if (r.code !== 0) return sendJson(res, 500, { ok: false, step: 'install', ...r });
+        if (r.code !== 0) {
+          const detail = String(r.err || r.out || '');
+          const m = detail.match(/包里还有「([^」]+)」/);
+          const msg = m
+            ? `这个包里带了一个附加目录「${m[1]}」，本机还没配同名目录；先在「附加目录」里加一个同名的（标签 ${m[1]}），再恢复`
+            : '安装失败：' + (detail.slice(0, 300) || '未知错误');
+          return sendJson(res, 400, { ok: false, step: 'install', error: msg, ...r });
+        }
         await pruneOld(cfg.backup, limitsOf(cfg.work).backups, false);
         sendJson(res, 200, { ok: true, package: pkg, log: r.out });
       } catch (e) {
